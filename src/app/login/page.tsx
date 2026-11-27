@@ -1,7 +1,7 @@
 'use client';
 
 import { useState, Suspense } from 'react';
-import { useRouter, useSearchParams } from 'next/navigation';
+import { useSearchParams } from 'next/navigation';
 import { createClient } from '@/lib/supabase/client';
 import { ShieldCheck, Loader2 } from 'lucide-react';
 import Link from 'next/link';
@@ -18,63 +18,77 @@ function AuthForm() {
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
 
-  const router = useRouter();
-  const supabase = createClient();
-
-  const handleSubmit = async (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    e.stopPropagation();
     setLoading(true);
     setError(null);
     setMessage(null);
 
-    if (mode === 'signup') {
-      const { data, error: signUpError } = await supabase.auth.signUp({
-        email,
-        password,
-        options: {
-          data: { full_name: fullName },
-        },
-      });
+    try {
+      const supabase = createClient();
+      const cleanEmail = email.trim();
 
-      if (signUpError) {
-        setError(signUpError.message);
-        setLoading(false);
+      if (mode === 'signup') {
+        const { data, error: signUpError } = await supabase.auth.signUp({
+          email: cleanEmail,
+          password,
+          options: {
+            data: { full_name: fullName.trim() },
+          },
+        });
+
+        if (signUpError) {
+          setError(signUpError.message);
+          return;
+        }
+
+        if (data.session) {
+          window.location.assign('/dashboard');
+          return;
+        }
+
+        setMessage(
+          'Account created. If email confirmation is enabled in Supabase, confirm your email first, then sign in.'
+        );
+        setMode('login');
         return;
       }
 
-      if (data.session) {
-        router.push('/dashboard');
-        router.refresh();
-      } else {
-        setMessage('Account created! Please check your email to confirm, or sign in.');
-        setMode('login');
+      const { data, error: signInError } = await supabase.auth.signInWithPassword({
+        email: cleanEmail,
+        password,
+      });
+
+      if (signInError) {
+        setError(signInError.message);
+        return;
       }
+
+      if (data.user) {
+        const { data: profile, error: profileError } = await supabase
+          .from('profiles')
+          .select('role, is_suspended')
+          .eq('id', data.user.id)
+          .single();
+
+        if (profileError) {
+          setError(`Signed in, but could not load profile: ${profileError.message}`);
+          return;
+        }
+
+        if (profile?.is_suspended) {
+          window.location.assign('/suspended');
+          return;
+        }
+
+        const destination = profile?.role === 'admin' ? '/admin' : '/dashboard';
+        window.location.assign(destination);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unexpected authentication error');
+    } finally {
       setLoading(false);
-      return;
-    }
-
-    // Login Flow
-    const { data, error: signInError } = await supabase.auth.signInWithPassword({
-      email,
-      password,
-    });
-
-    if (signInError) {
-      setError(signInError.message);
-      setLoading(false);
-      return;
-    }
-
-    if (data.user) {
-      const { data: profile } = await supabase
-        .from('profiles')
-        .select('role')
-        .eq('id', data.user.id)
-        .single();
-
-      const destination = profile?.role === 'admin' ? '/admin' : '/dashboard';
-      router.push(destination);
-      router.refresh();
     }
   };
 
@@ -90,12 +104,15 @@ function AuthForm() {
         </p>
       </div>
 
-      {/* Mode Switcher */}
       <div className="grid grid-cols-2 bg-slate-950 p-1 rounded-xl mb-6 border border-slate-800">
         <button
           type="button"
-          onClick={() => { setMode('login'); setError(null); }}
-          className={`py-2 text-sm font-medium rounded-lg transition ${
+          onClick={() => {
+            setMode('login');
+            setError(null);
+            setMessage(null);
+          }}
+          className={`py-2 text-sm font-medium rounded-lg transition cursor-pointer ${
             mode === 'login' ? 'bg-slate-800 text-white' : 'text-slate-400 hover:text-white'
           }`}
         >
@@ -103,8 +120,12 @@ function AuthForm() {
         </button>
         <button
           type="button"
-          onClick={() => { setMode('signup'); setError(null); }}
-          className={`py-2 text-sm font-medium rounded-lg transition ${
+          onClick={() => {
+            setMode('signup');
+            setError(null);
+            setMessage(null);
+          }}
+          className={`py-2 text-sm font-medium rounded-lg transition cursor-pointer ${
             mode === 'signup' ? 'bg-slate-800 text-white' : 'text-slate-400 hover:text-white'
           }`}
         >
@@ -167,10 +188,10 @@ function AuthForm() {
         <button
           type="submit"
           disabled={loading}
-          className="w-full py-3 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-semibold text-sm transition flex items-center justify-center gap-2"
+          className="w-full py-3 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-semibold text-sm transition flex items-center justify-center gap-2 cursor-pointer"
         >
           {loading && <Loader2 className="w-4 h-4 animate-spin" />}
-          {mode === 'login' ? 'Sign In' : 'Create Account'}
+          <span>{mode === 'login' ? 'Sign In' : 'Create Account'}</span>
         </button>
       </form>
     </div>
