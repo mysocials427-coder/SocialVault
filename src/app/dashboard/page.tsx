@@ -19,7 +19,12 @@ import {
   Sparkles,
   RefreshCw,
   PackageX,
+  Phone,
+  MessageCircle,
 } from 'lucide-react';
+
+// Replace with your Pro Social Vault WhatsApp number (country code + number, no '+' or spaces)
+const SUPPORT_WHATSAPP_NUMBER = '237673275906';
 
 interface Profile {
   id: string;
@@ -96,6 +101,9 @@ function ClientDashboardContent() {
   const [topupModalOpen, setTopupModalOpen] = useState(false);
   const [topupAmount, setTopupAmount] = useState<string>('2000');
   const [initiatingTopup, setInitiatingTopup] = useState(false);
+
+  // 24/7 WhatsApp support confirmation pop-up state
+  const [supportModalOpen, setSupportModalOpen] = useState(false);
 
   // Credential pop-up modal state
   const [purchasePopup, setPurchasePopup] = useState<PurchasePopupData | null>(null);
@@ -225,6 +233,17 @@ function ClientDashboardContent() {
   const hasInsufficientBalance = Boolean(selectedTier) && walletBalance < tierPrice;
   const isPurchaseButtonDisabled =
     !selectedTier || isOutOfStock || hasInsufficientBalance || buying;
+
+  const handleProceedToWhatsAppSupport = () => {
+    const cleanPhone = SUPPORT_WHATSAPP_NUMBER.replace(/\D/g, '');
+    const clientIdentifier = profile?.email ? ` (${profile.email})` : '';
+    const message = encodeURIComponent(
+      `Hello Pro Social Vault Support${clientIdentifier}, I need assistance with an account login or technical issue.`
+    );
+    const whatsappUrl = `https://wa.me/${cleanPhone}?text=${message}`;
+    setSupportModalOpen(false);
+    window.open(whatsappUrl, '_blank', 'noopener,noreferrer');
+  };
 
   const handleTopupSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -369,11 +388,11 @@ function ClientDashboardContent() {
             </p>
           </div>
 
-          <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2.5 sm:gap-3 shrink-0 w-full md:w-auto">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 sm:gap-3 shrink-0 w-full md:w-auto">
             <button
               type="button"
               onClick={() => setTopupModalOpen(true)}
-              className="inline-flex items-center justify-center gap-2 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold px-3.5 sm:px-4 py-2.5 rounded-xl text-xs sm:text-sm transition cursor-pointer"
+              className="inline-flex items-center justify-center gap-2 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold px-3.5 sm:px-4 py-2.5 rounded-xl text-xs sm:text-sm transition cursor-pointer whitespace-nowrap"
             >
               <Plus className="w-4 h-4 shrink-0" />
               <span>Top Up Wallet</span>
@@ -382,10 +401,18 @@ function ClientDashboardContent() {
               type="button"
               onClick={() => verifyPendingTopups(true)}
               disabled={verifyingTopup}
-              className="inline-flex items-center justify-center gap-2 bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 font-medium px-3.5 sm:px-4 py-2.5 rounded-xl text-xs sm:text-sm transition cursor-pointer"
+              className="inline-flex items-center justify-center gap-2 bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 font-medium px-3.5 sm:px-4 py-2.5 rounded-xl text-xs sm:text-sm transition cursor-pointer whitespace-nowrap"
             >
               <RefreshCw className={`w-4 h-4 shrink-0 ${verifyingTopup ? 'animate-spin' : ''}`} />
               <span>Verify Payment</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setSupportModalOpen(true)}
+              className="inline-flex items-center justify-center gap-2 bg-slate-900 hover:bg-slate-800 border border-emerald-500/40 text-emerald-300 font-semibold px-3.5 sm:px-4 py-2.5 rounded-xl text-xs sm:text-sm transition cursor-pointer whitespace-nowrap"
+            >
+              <Phone className="w-4 h-4 shrink-0" />
+              <span>24/7 Support</span>
             </button>
           </div>
         </section>
@@ -772,6 +799,56 @@ function ClientDashboardContent() {
           </div>
         )}
       </main>
+
+      {/* 24/7 SUPPORT CONFIRMATION POP-UP */}
+      {supportModalOpen && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
+          <div className="w-full max-w-md rounded-2xl bg-slate-900 border border-slate-800 p-5 sm:p-6 space-y-4 my-auto">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-emerald-400 font-bold text-base sm:text-lg">
+                <Phone className="w-5 h-5 shrink-0" />
+                <span>24/7 Support Team</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSupportModalOpen(false)}
+                aria-label="Close support dialog"
+                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
+              You should proceed to chat with our support team on WhatsApp if you have any{' '}
+              <strong className="text-white">account login</strong> or{' '}
+              <strong className="text-white">technical issues</strong>.
+            </p>
+
+            <div className="rounded-xl bg-slate-950 border border-slate-800 p-3 text-xs text-slate-400">
+              Contact: <strong className="text-white">Pro Social Vault</strong> —
+            </div>
+
+            <div className="flex flex-col-reverse sm:flex-row items-stretch sm:items-center justify-end gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={() => setSupportModalOpen(false)}
+                className="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold text-xs sm:text-sm transition cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleProceedToWhatsAppSupport}
+                className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs sm:text-sm transition cursor-pointer"
+              >
+                <MessageCircle className="w-4 h-4 shrink-0" />
+                <span>Proceed to WhatsApp Chat</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* TOP-UP MODAL (Fapshi) */}
       {topupModalOpen && (

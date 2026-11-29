@@ -53,7 +53,7 @@ export default function HomePage() {
           </div>
 
           <h1 className="text-4xl sm:text-6xl md:text-7xl font-black tracking-tight text-white leading-[1.06] max-w-4xl mx-auto">
-            Verified Social Media Accounts, Delivered Instantly.
+            Secured Social Media Accounts, Delivered Instantly.
           </h1>
 
           <p className="mt-5 sm:mt-6 text-sm sm:text-lg text-slate-400 max-w-2xl mx-auto leading-relaxed">
