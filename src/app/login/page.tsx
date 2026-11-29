@@ -3,8 +3,9 @@
 import { useState, Suspense } from 'react';
 import { useSearchParams } from 'next/navigation';
 import { createClient } from '@/lib/supabase/client';
-import { ShieldCheck, Loader2 } from 'lucide-react';
+import { ShieldCheck, Loader2, Eye, EyeOff } from 'lucide-react';
 import Link from 'next/link';
+import ForgotPasswordModal from '@/components/ForgotPasswordModal';
 
 function AuthForm() {
   const searchParams = useSearchParams();
@@ -14,6 +15,8 @@ function AuthForm() {
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [forgotOpen, setForgotOpen] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
@@ -174,15 +177,25 @@ function AuthForm() {
 
         <div>
           <label className="block text-xs font-medium text-slate-400 mb-1.5">Password</label>
-          <input
-            type="password"
-            required
-            minLength={6}
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            placeholder="••••••••"
-            className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-white text-sm focus:outline-none focus:border-emerald-500"
-          />
+          <div className="relative">
+            <input
+              type={showPassword ? 'text' : 'password'}
+              required
+              minLength={6}
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              placeholder="••••••••"
+              className="w-full pl-3.5 pr-11 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-white text-sm focus:outline-none focus:border-emerald-500"
+            />
+            <button
+              type="button"
+              onClick={() => setShowPassword((prev) => !prev)}
+              aria-label={showPassword ? 'Hide password' : 'Show password'}
+              className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white cursor-pointer"
+            >
+              {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+            </button>
+          </div>
         </div>
 
         <button
@@ -193,7 +206,25 @@ function AuthForm() {
           {loading && <Loader2 className="w-4 h-4 animate-spin" />}
           <span>{mode === 'login' ? 'Sign In' : 'Create Account'}</span>
         </button>
+
+        {mode === 'login' && (
+          <div className="pt-1 text-center">
+            <button
+              type="button"
+              onClick={() => setForgotOpen(true)}
+              className="text-xs font-medium text-emerald-400 hover:text-emerald-300 hover:underline cursor-pointer"
+            >
+              Forgot Password?
+            </button>
+          </div>
+        )}
       </form>
+
+      <ForgotPasswordModal
+        isOpen={forgotOpen}
+        onClose={() => setForgotOpen(false)}
+        defaultEmail={email}
+      />
     </div>
   );
 }

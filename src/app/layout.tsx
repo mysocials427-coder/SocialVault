@@ -14,7 +14,7 @@ const geistMono = Geist_Mono({
 
 export const metadata: Metadata = {
   title: {
-    default: "SocialVault — Secured Social Media Accounts",
+    default: "SocialVault",
     template: "%s | SocialVault",
   },
   description:
