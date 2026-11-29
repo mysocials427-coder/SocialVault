@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import crypto from "crypto";
 import { createClient } from "@supabase/supabase-js";
+import { resetStore } from "@/lib/password-reset-store";
 
 const supabaseAdmin = createClient(
   process.env.NEXT_PUBLIC_SUPABASE_URL!,
@@ -9,47 +10,48 @@ const supabaseAdmin = createClient(
 
 export async function POST(req: Request) {
   try {
-    const { email, code, newPassword, confirmPassword } = await req.json();
+    const { email, code, newPassword } = await req.json();
     const normalizedEmail = String(email || "").trim().toLowerCase();
     const cleanCode = String(code || "").trim();
+    const password = String(newPassword || "");
 
-    if (!normalizedEmail || !cleanCode || !newPassword || !confirmPassword) {
+    if (!normalizedEmail || !cleanCode || !password) {
       return NextResponse.json(
-        { message: "All fields are required." },
+        { message: "Email, verification code, and new password are required." },
         { status: 400 }
       );
     }
 
-    if (newPassword !== confirmPassword) {
-      return NextResponse.json(
-        { message: "New password and confirm password do not match." },
-        { status: 400 }
-      );
-    }
-
-    if (newPassword.length < 6) {
+    if (password.length < 6) {
       return NextResponse.json(
         { message: "Password must be at least 6 characters." },
         { status: 400 }
       );
     }
 
-    const codeHash = crypto
+    const entry = resetStore.get(normalizedEmail);
+    const now = Date.now();
+
+    if (!entry || entry.used || now > entry.expiresAt) {
+      return NextResponse.json(
+        { message: "Invalid or expired verification code." },
+        { status: 400 }
+      );
+    }
+
+    const submittedHash = crypto
       .createHash("sha256")
       .update(cleanCode)
       .digest("hex");
 
-    const { data: record } = await supabaseAdmin
-      .from("password_reset_codes")
-      .select("*")
-      .eq("email", normalizedEmail)
-      .eq("code_hash", codeHash)
-      .eq("used", false)
-      .order("created_at", { ascending: false })
-      .limit(1)
-      .maybeSingle();
+    const expectedBuf = Buffer.from(entry.codeHash, "hex");
+    const submittedBuf = Buffer.from(submittedHash, "hex");
 
-    if (!record || new Date(record.expires_at) < new Date()) {
+    const isMatch =
+      expectedBuf.length === submittedBuf.length &&
+      crypto.timingSafeEqual(expectedBuf, submittedBuf);
+
+    if (!isMatch) {
       return NextResponse.json(
         { message: "Invalid or expired verification code." },
         { status: 400 }
@@ -61,7 +63,7 @@ export async function POST(req: Request) {
 
     if (listError) {
       return NextResponse.json(
-        { message: "Failed to locate user account." },
+        { message: "Could not locate account." },
         { status: 500 }
       );
     }
@@ -72,31 +74,31 @@ export async function POST(req: Request) {
 
     if (!matchedUser) {
       return NextResponse.json(
-        { message: "There's no registered account with this email." },
+        { message: "Account not found." },
         { status: 404 }
       );
     }
 
     const { error: updateError } =
       await supabaseAdmin.auth.admin.updateUserById(matchedUser.id, {
-        password: newPassword,
+        password,
       });
 
     if (updateError) {
       return NextResponse.json(
-        { message: updateError.message || "Failed to update password." },
+        { message: updateError.message || "Could not update password." },
         { status: 500 }
       );
     }
 
-    await supabaseAdmin
-      .from("password_reset_codes")
-      .update({ used: true })
-      .eq("id", record.id);
+    resetStore.set(normalizedEmail, {
+      ...entry,
+      used: true,
+    });
 
     return NextResponse.json({
       success: true,
-      message: "Password updated successfully. You can now sign in.",
+      message: "Password updated successfully.",
     });
   } catch {
     return NextResponse.json(
