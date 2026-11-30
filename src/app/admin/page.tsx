@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useState, useCallback, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import { createClient } from '@/lib/supabase/client';
 import {
@@ -17,6 +17,10 @@ import {
   CheckCircle2,
   Loader2,
   RefreshCw,
+  Settings,
+  Send,
+  Megaphone,
+  Lock,
 } from 'lucide-react';
 
 interface Platform {
@@ -74,11 +78,13 @@ interface TransactionRow {
 
 export default function AdminDashboardPage() {
   const router = useRouter();
-  const supabase = createClient();
+  const [supabase] = useState(() => createClient());
+  const syncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const [activeTab, setActiveTab] = useState<
-    'catalog' | 'upload' | 'inventory' | 'finance' | 'users'
+    'catalog' | 'upload' | 'inventory' | 'finance' | 'users' | 'settings'
   >('catalog');
+  const [authorized, setAuthorized] = useState(false);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
@@ -105,42 +111,33 @@ export default function AdminDashboardPage() {
   const [savingTier, setSavingTier] = useState(false);
   const [deletingTierId, setDeletingTierId] = useState<string | null>(null);
 
-  // Upload logins form
+  // Upload logins form (two separate fields: Phone number or username + Password)
   const [uploadPlatformId, setUploadPlatformId] = useState('');
   const [uploadTierId, setUploadTierId] = useState('');
-  const [bulkLoginsText, setBulkLoginsText] = useState('');
+  const [loginIdentifier, setLoginIdentifier] = useState('');
+  const [loginPassword, setLoginPassword] = useState('');
   const [uploadingLogins, setUploadingLogins] = useState(false);
 
   // Suspension reason input per user
   const [suspendReasons, setSuspendReasons] = useState<Record<string, string>>({});
   const [togglingUserId, setTogglingUserId] = useState<string | null>(null);
 
-  const loadAdminData = useCallback(async () => {
-    const {
-      data: { user },
-    } = await supabase.auth.getUser();
+  // Admin Settings: Change Password
+  const [adminNewPassword, setAdminNewPassword] = useState('');
+  const [adminConfirmPassword, setAdminConfirmPassword] = useState('');
+  const [updatingAdminPassword, setUpdatingAdminPassword] = useState(false);
 
-    if (!user) {
-      router.push('/login');
-      return;
-    }
+  // Admin Settings: General Email to all registered clients
+  const [broadcastSubject, setBroadcastSubject] = useState('');
+  const [broadcastBody, setBroadcastBody] = useState('');
+  const [sendingBroadcastEmail, setSendingBroadcastEmail] = useState(false);
 
-    const { data: me } = await supabase
-      .from('profiles')
-      .select('role, is_suspended')
-      .eq('id', user.id)
-      .single();
+  // Admin Settings: Promotion Notification to all client dashboards
+  const [promoTitle, setPromoTitle] = useState('');
+  const [promoMessage, setPromoMessage] = useState('');
+  const [sendingPromoNotification, setSendingPromoNotification] = useState(false);
 
-    if (me?.is_suspended) {
-      router.push('/suspended');
-      return;
-    }
-
-    if (me?.role !== 'admin') {
-      router.push('/dashboard');
-      return;
-    }
-
+  const fetchAdminTables = useCallback(async () => {
     const [
       { data: platData },
       { data: tierData },
@@ -192,46 +189,72 @@ export default function AdminDashboardPage() {
       setTierPlatformId('');
       setUploadPlatformId('');
     }
+  }, [supabase]);
 
+  const verifyAndLoad = useCallback(async () => {
+    const {
+      data: { user },
+    } = await supabase.auth.getUser();
+
+    if (!user) {
+      router.replace('/login');
+      return;
+    }
+
+    const { data: me, error: meError } = await supabase
+      .from('profiles')
+      .select('role, is_suspended')
+      .eq('id', user.id)
+      .single();
+
+    if (meError || !me) {
+      router.replace('/dashboard');
+      return;
+    }
+
+    if (me.is_suspended) {
+      router.replace('/suspended');
+      return;
+    }
+
+    if (me.role !== 'admin') {
+      router.replace('/dashboard');
+      return;
+    }
+
+    setAuthorized(true);
+    await fetchAdminTables();
     setLoading(false);
     setRefreshing(false);
-  }, [router, supabase]);
+  }, [router, supabase, fetchAdminTables]);
 
   useEffect(() => {
-    loadAdminData();
-  }, [loadAdminData]);
+    verifyAndLoad();
+  }, [verifyAndLoad]);
 
-  // Live sync whenever client payments, purchases, or inventory change
+  // Debounced live sync once authorized
   useEffect(() => {
+    if (!authorized) return;
+
+    const scheduleSync = () => {
+      if (syncTimerRef.current) clearTimeout(syncTimerRef.current);
+      syncTimerRef.current = setTimeout(() => {
+        fetchAdminTables();
+      }, 250);
+    };
+
     const channel = supabase
       .channel('admin-live-finance-sync')
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'transactions' },
-        () => {
-          loadAdminData();
-        }
-      )
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'profiles' },
-        () => {
-          loadAdminData();
-        }
-      )
-      .on(
-        'postgres_changes',
-        { event: '*', schema: 'public', table: 'account_inventory' },
-        () => {
-          loadAdminData();
-        }
-      )
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'transactions' }, scheduleSync)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'profiles' }, scheduleSync)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'account_inventory' }, scheduleSync)
       .subscribe();
 
     return () => {
+      if (syncTimerRef.current) clearTimeout(syncTimerRef.current);
       supabase.removeChannel(channel);
     };
-  }, [supabase, loadAdminData]);
+  }, [authorized, supabase, fetchAdminTables]);
 
   const tiersForUploadPlatform = ageTiers.filter((t) => t.platform_id === uploadPlatformId);
 
@@ -253,7 +276,8 @@ export default function AdminDashboardPage() {
   const handleManualSync = async () => {
     setRefreshing(true);
     clearAlerts();
-    await loadAdminData();
+    await fetchAdminTables();
+    setRefreshing(false);
     setStatusMsg('Dashboard & financial records synced.');
   };
 
@@ -278,7 +302,7 @@ export default function AdminDashboardPage() {
     setPlatformName('');
     setPlatformDesc('');
     setStatusMsg('Platform added successfully.');
-    await loadAdminData();
+    await fetchAdminTables();
   };
 
   const handleTogglePlatformActive = async (platform: Platform) => {
@@ -293,7 +317,7 @@ export default function AdminDashboardPage() {
       return;
     }
     setStatusMsg(`Updated ${platform.name} status.`);
-    await loadAdminData();
+    await fetchAdminTables();
   };
 
   const handleDeletePlatform = async (platform: Platform) => {
@@ -315,7 +339,7 @@ export default function AdminDashboardPage() {
     setStatusMsg(
       `Deleted "${platform.name}" and everything under it. Historical purchase records remain intact.`
     );
-    await loadAdminData();
+    await fetchAdminTables();
   };
 
   const handleAddAgeTier = async (e: React.FormEvent) => {
@@ -345,7 +369,7 @@ export default function AdminDashboardPage() {
     setTierPrice('');
     setTierDesc('');
     setStatusMsg('Account age tier added.');
-    await loadAdminData();
+    await fetchAdminTables();
   };
 
   const handleDeleteAgeTier = async (tier: AgeTier, platformNameLabel: string) => {
@@ -365,45 +389,36 @@ export default function AdminDashboardPage() {
     }
 
     setStatusMsg(`Deleted age tier "${tier.label}".`);
-    await loadAdminData();
+    await fetchAdminTables();
   };
 
   const handleUploadLogins = async (e: React.FormEvent) => {
     e.preventDefault();
     clearAlerts();
 
+    const cleanIdentifier = loginIdentifier.trim();
+    const cleanPassword = loginPassword.trim();
+
     if (!uploadPlatformId || !uploadTierId) {
       setErrorMsg('Select both a platform and an age tier first.');
       return;
     }
 
-    const lines = bulkLoginsText
-      .split('\n')
-      .map((l) => l.trim())
-      .filter(Boolean);
-
-    if (lines.length === 0) {
-      setErrorMsg('Enter at least one login line (username:password:email:notes).');
+    if (!cleanIdentifier || !cleanPassword) {
+      setErrorMsg('Please enter both Phone Number or Username and Password.');
       return;
     }
 
-    const rowsToInsert = lines.map((line) => {
-      const parts = line.split(':').map((p) => p.trim());
-      return {
-        platform_id: uploadPlatformId,
-        age_tier_id: uploadTierId,
-        status: 'available',
-        credentials: {
-          username: parts[0] || '',
-          password: parts[1] || '',
-          ...(parts[2] ? { email: parts[2] } : {}),
-          ...(parts[3] ? { notes: parts.slice(3).join(':') } : {}),
-        },
-      };
-    });
-
     setUploadingLogins(true);
-    const { error } = await supabase.from('account_inventory').insert(rowsToInsert);
+    const { error } = await supabase.from('account_inventory').insert({
+      platform_id: uploadPlatformId,
+      age_tier_id: uploadTierId,
+      status: 'available',
+      credentials: {
+        username: cleanIdentifier,
+        password: cleanPassword,
+      },
+    });
     setUploadingLogins(false);
 
     if (error) {
@@ -411,9 +426,10 @@ export default function AdminDashboardPage() {
       return;
     }
 
-    setBulkLoginsText('');
-    setStatusMsg(`Uploaded ${rowsToInsert.length} login account(s) into available stock.`);
-    await loadAdminData();
+    setLoginIdentifier('');
+    setLoginPassword('');
+    setStatusMsg('Uploaded 1 login account into available stock.');
+    await fetchAdminTables();
   };
 
   const handleToggleSuspension = async (targetUser: UserProfileRow) => {
@@ -441,20 +457,137 @@ export default function AdminDashboardPage() {
         ? `Suspended ${targetUser.email}.`
         : `Reactivated ${targetUser.email}.`
     );
-    await loadAdminData();
+    await fetchAdminTables();
+  };
+
+  const handleAdminPasswordChange = async (e: React.FormEvent) => {
+    e.preventDefault();
+    clearAlerts();
+
+    if (adminNewPassword.length < 6) {
+      setErrorMsg('New admin password must be at least 6 characters.');
+      return;
+    }
+
+    if (adminNewPassword !== adminConfirmPassword) {
+      setErrorMsg('New admin password and confirm password do not match.');
+      return;
+    }
+
+    setUpdatingAdminPassword(true);
+    const { error } = await supabase.auth.updateUser({
+      password: adminNewPassword,
+    });
+    setUpdatingAdminPassword(false);
+
+    if (error) {
+      setErrorMsg(error.message);
+      return;
+    }
+
+    setAdminNewPassword('');
+    setAdminConfirmPassword('');
+    setStatusMsg('Admin password updated successfully.');
+  };
+
+  const handleSendBroadcastEmail = async (e: React.FormEvent) => {
+    e.preventDefault();
+    clearAlerts();
+
+    if (!broadcastSubject.trim() || !broadcastBody.trim()) {
+      setErrorMsg('Please provide both an email subject and message.');
+      return;
+    }
+
+    const clientEmails = Array.from(
+      new Set(
+        users
+          .filter((u) => u.role !== 'admin' && Boolean(u.email))
+          .map((u) => u.email.trim())
+      )
+    );
+
+    if (clientEmails.length === 0) {
+      setErrorMsg('No registered client emails found.');
+      return;
+    }
+
+    setSendingBroadcastEmail(true);
+    try {
+      const res = await fetch('/api/admin/broadcast-email', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          recipients: clientEmails,
+          subject: broadcastSubject.trim(),
+          message: broadcastBody.trim(),
+        }),
+      });
+
+      const rawText = await res.text();
+      let data: { message?: string } = {};
+      try {
+        data = rawText ? JSON.parse(rawText) : {};
+      } catch {
+        data = { message: rawText || `Request failed (${res.status})` };
+      }
+
+      if (!res.ok) {
+        setErrorMsg(data.message || `Failed to send broadcast email (${res.status}).`);
+        return;
+      }
+
+      setBroadcastSubject('');
+      setBroadcastBody('');
+      setStatusMsg(
+        data.message || `General email sent to ${clientEmails.length} registered client(s).`
+      );
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : 'Network error while sending broadcast email.';
+      setErrorMsg(detail);
+    } finally {
+      setSendingBroadcastEmail(false);
+    }
+  };
+
+  const handleSendPromotionNotification = async (e: React.FormEvent) => {
+    e.preventDefault();
+    clearAlerts();
+
+    if (!promoTitle.trim() || !promoMessage.trim()) {
+      setErrorMsg('Please enter a promotion title and message.');
+      return;
+    }
+
+    setSendingPromoNotification(true);
+    const { error } = await supabase.from('admin_notifications').insert({
+      title: promoTitle.trim(),
+      message: promoMessage.trim(),
+      category: 'promotion',
+    });
+    setSendingPromoNotification(false);
+
+    if (error) {
+      setErrorMsg(error.message);
+      return;
+    }
+
+    setPromoTitle('');
+    setPromoMessage('');
+    setStatusMsg('Promotion notification pushed to all client dashboards.');
   };
 
   const handleLogout = async () => {
     await supabase.auth.signOut();
-    router.push('/login');
+    router.replace('/login');
     router.refresh();
   };
 
-  if (loading) {
+  if (loading || !authorized) {
     return (
       <div className="min-h-screen bg-slate-950 text-slate-300 flex items-center justify-center gap-2 px-4">
         <Loader2 className="w-5 h-5 animate-spin text-emerald-400 shrink-0" />
-        <span className="text-sm">Loading Admin Dashboard...</span>
+        <span className="text-sm">Verifying admin access...</span>
       </div>
     );
   }
@@ -491,9 +624,17 @@ export default function AdminDashboardPage() {
     return true;
   });
 
+  const adminTabs = [
+    { id: 'catalog', label: 'Platforms & Age Tiers', shortLabel: 'Catalog', icon: Layers },
+    { id: 'upload', label: 'Upload Logins', shortLabel: 'Upload', icon: KeyRound },
+    { id: 'inventory', label: 'Inventory', shortLabel: 'Stock', icon: PackageCheck },
+    { id: 'finance', label: 'Finance & Purchase Reports', shortLabel: 'Finance', icon: Wallet },
+    { id: 'users', label: 'Users & Suspension', shortLabel: 'Users', icon: Users },
+    { id: 'settings', label: 'Settings', shortLabel: 'Settings', icon: Settings },
+  ] as const;
+
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 overflow-x-hidden">
-      {/* Top Bar */}
       <header className="border-b border-slate-800 bg-slate-900/80 backdrop-blur sticky top-0 z-20">
         <div className="max-w-6xl mx-auto px-3 sm:px-6 min-h-16 py-2 flex flex-wrap items-center justify-between gap-2 sm:gap-4">
           <div className="flex items-center gap-2 font-bold text-base sm:text-lg min-w-0">
@@ -521,14 +662,13 @@ export default function AdminDashboardPage() {
               className="inline-flex items-center gap-1.5 px-2.5 sm:px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-xs font-semibold text-slate-300 cursor-pointer"
             >
               <LogOut className="w-4 h-4 shrink-0" />
-              <span className="hidden xs:inline sm:inline">Sign Out</span>
+              <span>Sign Out</span>
             </button>
           </div>
         </div>
       </header>
 
       <main className="max-w-6xl mx-auto px-3 sm:px-6 py-6 sm:py-8 space-y-6">
-        {/* Synced Financial & Stock Overview */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 sm:gap-4">
           <div className="rounded-2xl bg-slate-900 border border-slate-800 p-4 min-w-0">
             <div className="text-xs text-slate-400">Fapshi Deposits Paid</div>
@@ -566,7 +706,6 @@ export default function AdminDashboardPage() {
           </div>
         </div>
 
-        {/* Alerts */}
         {errorMsg && (
           <div className="p-3.5 sm:p-4 rounded-xl bg-red-500/10 border border-red-500/30 text-red-300 text-xs sm:text-sm break-words">
             {errorMsg}
@@ -578,78 +717,30 @@ export default function AdminDashboardPage() {
           </div>
         )}
 
-        {/* Tabs */}
-        <div className="flex items-center gap-2 overflow-x-auto pb-2.5 border-b border-slate-800">
-          <button
-            type="button"
-            onClick={() => setActiveTab('catalog')}
-            className={`inline-flex items-center gap-2 px-3.5 sm:px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold cursor-pointer shrink-0 ${
-              activeTab === 'catalog'
-                ? 'bg-emerald-500 text-slate-950'
-                : 'bg-slate-900 text-slate-300 hover:bg-slate-800 border border-slate-800'
-            }`}
-          >
-            <Layers className="w-4 h-4" />
-            <span>Platforms & Age Tiers</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setActiveTab('upload')}
-            className={`inline-flex items-center gap-2 px-3.5 sm:px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold cursor-pointer shrink-0 ${
-              activeTab === 'upload'
-                ? 'bg-emerald-500 text-slate-950'
-                : 'bg-slate-900 text-slate-300 hover:bg-slate-800 border border-slate-800'
-            }`}
-          >
-            <KeyRound className="w-4 h-4" />
-            <span>Upload Logins</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setActiveTab('inventory')}
-            className={`inline-flex items-center gap-2 px-3.5 sm:px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold cursor-pointer shrink-0 ${
-              activeTab === 'inventory'
-                ? 'bg-emerald-500 text-slate-950'
-                : 'bg-slate-900 text-slate-300 hover:bg-slate-800 border border-slate-800'
-            }`}
-          >
-            <PackageCheck className="w-4 h-4" />
-            <span>Inventory</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setActiveTab('finance')}
-            className={`inline-flex items-center gap-2 px-3.5 sm:px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold cursor-pointer shrink-0 ${
-              activeTab === 'finance'
-                ? 'bg-emerald-500 text-slate-950'
-                : 'bg-slate-900 text-slate-300 hover:bg-slate-800 border border-slate-800'
-            }`}
-          >
-            <Wallet className="w-4 h-4" />
-            <span>Finance & Purchase Reports</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setActiveTab('users')}
-            className={`inline-flex items-center gap-2 px-3.5 sm:px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold cursor-pointer shrink-0 ${
-              activeTab === 'users'
-                ? 'bg-emerald-500 text-slate-950'
-                : 'bg-slate-900 text-slate-300 hover:bg-slate-800 border border-slate-800'
-            }`}
-          >
-            <Users className="w-4 h-4" />
-            <span>Users & Suspension</span>
-          </button>
+        <div className="grid grid-cols-3 gap-2.5 sm:flex sm:items-center sm:flex-wrap sm:gap-2 pb-3 border-b border-slate-800">
+          {adminTabs.map(({ id, label, shortLabel, icon: Icon }) => {
+            const isSelected = activeTab === id;
+            return (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setActiveTab(id)}
+                className={`flex flex-col sm:flex-row items-center justify-center gap-1.5 sm:gap-2 p-3 sm:px-4 sm:py-2.5 rounded-2xl sm:rounded-xl text-xs sm:text-sm font-semibold transition cursor-pointer min-h-[72px] sm:min-h-0 text-center ${
+                  isSelected
+                    ? 'bg-emerald-500 text-slate-950 shadow-sm'
+                    : 'bg-slate-900 text-slate-300 hover:bg-slate-800 border border-slate-800'
+                }`}
+              >
+                <Icon className="w-5 h-5 sm:w-4 sm:h-4 shrink-0" />
+                <span className="sm:hidden leading-tight">{shortLabel}</span>
+                <span className="hidden sm:inline">{label}</span>
+              </button>
+            );
+          })}
         </div>
 
-        {/* TAB 1: PLATFORMS & AGE TIERS */}
         {activeTab === 'catalog' && (
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
-            {/* Add & Manage Platforms */}
             <div className="rounded-2xl bg-slate-900 border border-slate-800 p-4 sm:p-6 space-y-4 min-w-0">
               <h2 className="text-sm sm:text-base font-bold text-white">Add Social Media Platform</h2>
               <form onSubmit={handleAddPlatform} className="space-y-3">
@@ -736,9 +827,8 @@ export default function AdminDashboardPage() {
               </div>
             </div>
 
-            {/* Add & Manage Age Tiers */}
             <div className="rounded-2xl bg-slate-900 border border-slate-800 p-4 sm:p-6 space-y-4 min-w-0">
-              <h2 className="text-sm sm:text-base font-bold text-white">Add Account Age & Price (XAF)</h2>
+              <h2 className="text-sm sm:text-base font-bold text-white">Add Account Age &amp; Price (XAF)</h2>
               <form onSubmit={handleAddAgeTier} className="space-y-3">
                 <div>
                   <label className="block text-xs text-slate-400 mb-1">Platform</label>
@@ -765,7 +855,7 @@ export default function AdminDashboardPage() {
                     <input
                       type="text"
                       required
-                      placeholder="e.g., 6 Months Old, 2021 Aged"
+                      placeholder="e.g., 6 Months Old, 3 years old"
                       value={tierLabel}
                       onChange={(e) => setTierLabel(e.target.value)}
                       className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-sm text-white"
@@ -777,7 +867,7 @@ export default function AdminDashboardPage() {
                       type="number"
                       min={1}
                       required
-                      placeholder="e.g., 5000"
+                      placeholder="e.g., 1800"
                       value={tierPrice}
                       onChange={(e) => setTierPrice(e.target.value)}
                       className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-sm text-white"
@@ -788,7 +878,7 @@ export default function AdminDashboardPage() {
                   <label className="block text-xs text-slate-400 mb-1">Notes (Optional)</label>
                   <input
                     type="text"
-                    placeholder="e.g., Original email included"
+                    placeholder="e.g., Clean account ready for immediate delivery"
                     value={tierDesc}
                     onChange={(e) => setTierDesc(e.target.value)}
                     className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-sm text-white"
@@ -854,14 +944,13 @@ export default function AdminDashboardPage() {
           </div>
         )}
 
-        {/* TAB 2: UPLOAD LOGINS */}
         {activeTab === 'upload' && (
-          <div className="rounded-2xl bg-slate-900 border border-slate-800 p-4 sm:p-6 max-w-3xl space-y-4">
-            <h2 className="text-sm sm:text-base font-bold text-white">Upload Account Logins (Single or Bulk)</h2>
+          <div className="rounded-2xl bg-slate-900 border border-slate-800 p-4 sm:p-6 max-w-2xl space-y-4">
+            <h2 className="text-sm sm:text-base font-bold text-white">Upload Account Login</h2>
             <p className="text-xs text-slate-400 leading-relaxed">
-              Select the platform and account age tier, then paste one login per line using{' '}
-              <code className="text-emerald-300 break-all">username:password:email:notes</code>. Each account
-              is sold once and removed from available stock upon purchase.
+              Select the platform and account age tier, enter the phone number or username in the first
+              field and the password in the second field, then upload. Each account is sold independently
+              and strictly once.
             </p>
 
             <form onSubmit={handleUploadLogins} className="space-y-4">
@@ -903,15 +992,29 @@ export default function AdminDashboardPage() {
 
               <div>
                 <label className="block text-xs text-slate-400 mb-1">
-                  Login Credentials (One Account Per Line)
+                  Phone Number or Username
                 </label>
-                <textarea
-                  rows={7}
+                <input
+                  type="text"
                   required
-                  placeholder={`user_one:Pass123!:mail1@example.com:2FA backup ready\nuser_two:Pass456#:mail2@example.com:Clean IP`}
-                  value={bulkLoginsText}
-                  onChange={(e) => setBulkLoginsText(e.target.value)}
-                  className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-xs font-mono text-white"
+                  placeholder="e.g., 650739106 or account_username"
+                  value={loginIdentifier}
+                  onChange={(e) => setLoginIdentifier(e.target.value)}
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-sm font-mono text-white"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">
+                  Password
+                </label>
+                <input
+                  type="text"
+                  required
+                  placeholder="Enter account password"
+                  value={loginPassword}
+                  onChange={(e) => setLoginPassword(e.target.value)}
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-sm font-mono text-white"
                 />
               </div>
 
@@ -921,13 +1024,12 @@ export default function AdminDashboardPage() {
                 className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-slate-950 font-bold text-xs sm:text-sm cursor-pointer"
               >
                 {uploadingLogins && <Loader2 className="w-4 h-4 animate-spin" />}
-                <span>{uploadingLogins ? 'Uploading...' : 'Upload Logins to Stock'}</span>
+                <span>{uploadingLogins ? 'Uploading...' : 'Upload Login to Stock'}</span>
               </button>
             </form>
           </div>
         )}
 
-        {/* TAB 3: INVENTORY */}
         {activeTab === 'inventory' && (
           <div className="rounded-2xl bg-slate-900 border border-slate-800 overflow-hidden">
             <div className="p-4 sm:p-5 border-b border-slate-800">
@@ -946,11 +1048,11 @@ export default function AdminDashboardPage() {
                       <span className="font-bold text-white">
                         {platformMap[item.platform_id] || 'Platform'}
                       </span>
-                      <span className="mx-2 text-slate-500">•</span>
+                      <span className="mx-2 text-slate-500">&bull;</span>
                       <span className="text-emerald-400 font-semibold">
                         {tierMap[item.age_tier_id] || 'Tier'}
                       </span>
-                      <span className="mx-2 text-slate-500">•</span>
+                      <span className="mx-2 text-slate-500">&bull;</span>
                       <span className="font-mono text-slate-300 break-all">
                         {item.credentials?.username || '—'}
                       </span>
@@ -973,13 +1075,12 @@ export default function AdminDashboardPage() {
           </div>
         )}
 
-        {/* TAB 4: SYNCED FINANCE & PERMANENT PURCHASE REPORTS */}
         {activeTab === 'finance' && (
           <div className="rounded-2xl bg-slate-900 border border-slate-800 overflow-hidden">
             <div className="p-4 sm:p-5 border-b border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="min-w-0">
                 <h2 className="text-sm sm:text-base font-bold text-white">
-                  Synced Client Payments & Permanent Purchase History
+                  Synced Client Payments &amp; Permanent Purchase History
                 </h2>
                 <p className="text-xs text-slate-400 mt-0.5 leading-relaxed">
                   Every Fapshi wallet top-up and account purchase reflects here in real time and remains archived even if a platform is deleted.
@@ -1057,7 +1158,7 @@ export default function AdminDashboardPage() {
                             {isPurchase ? 'Purchase' : 'Fapshi Deposit'}
                           </span>
                           <span className="font-bold text-white break-all">{email}</span>
-                          <span className="text-slate-500 hidden sm:inline">•</span>
+                          <span className="text-slate-500 hidden sm:inline">&bull;</span>
                           <span className="text-slate-300 break-words">{itemLabel}</span>
                         </div>
                         <div className="text-slate-500 break-all">
@@ -1094,11 +1195,10 @@ export default function AdminDashboardPage() {
           </div>
         )}
 
-        {/* TAB 5: USERS & SUSPENSION */}
         {activeTab === 'users' && (
           <div className="rounded-2xl bg-slate-900 border border-slate-800 overflow-hidden">
             <div className="p-4 sm:p-5 border-b border-slate-800">
-              <h2 className="text-sm sm:text-base font-bold text-white">User Accounts — Suspend or Activate</h2>
+              <h2 className="text-sm sm:text-base font-bold text-white">User Accounts &mdash; Suspend or Activate</h2>
               <p className="text-xs text-slate-400 mt-0.5 leading-relaxed">
                 Suspended users are blocked from signing in to dashboards or purchasing accounts until reactivated.
               </p>
@@ -1176,6 +1276,158 @@ export default function AdminDashboardPage() {
                 </div>
               ))}
             </div>
+          </div>
+        )}
+
+        {activeTab === 'settings' && (
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
+            <form
+              onSubmit={handleAdminPasswordChange}
+              className="rounded-2xl bg-slate-900 border border-slate-800 p-4 sm:p-6 space-y-4 min-w-0"
+            >
+              <div className="flex items-center gap-2">
+                <Lock className="w-4 h-4 text-emerald-400 shrink-0" />
+                <h2 className="text-sm sm:text-base font-bold text-white">Change Admin Password</h2>
+              </div>
+              <p className="text-xs text-slate-400">
+                Set a new password for your admin account.
+              </p>
+
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">New Password</label>
+                <input
+                  type="password"
+                  required
+                  minLength={6}
+                  placeholder="Enter new admin password"
+                  value={adminNewPassword}
+                  onChange={(e) => setAdminNewPassword(e.target.value)}
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-sm text-white"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">Confirm New Password</label>
+                <input
+                  type="password"
+                  required
+                  minLength={6}
+                  placeholder="Re-enter new admin password"
+                  value={adminConfirmPassword}
+                  onChange={(e) => setAdminConfirmPassword(e.target.value)}
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-sm text-white"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={updatingAdminPassword}
+                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-bold text-xs cursor-pointer"
+              >
+                {updatingAdminPassword && <Loader2 className="w-4 h-4 animate-spin" />}
+                <span>{updatingAdminPassword ? 'Updating...' : 'Update Admin Password'}</span>
+              </button>
+            </form>
+
+            <form
+              onSubmit={handleSendPromotionNotification}
+              className="rounded-2xl bg-slate-900 border border-slate-800 p-4 sm:p-6 space-y-4 min-w-0"
+            >
+              <div className="flex items-center gap-2">
+                <Megaphone className="w-4 h-4 text-emerald-400 shrink-0" />
+                <h2 className="text-sm sm:text-base font-bold text-white">
+                  Send Promotion to All Client Dashboards
+                </h2>
+              </div>
+              <p className="text-xs text-slate-400">
+                Appears automatically on every client&apos;s notification bell and activity log.
+              </p>
+
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">Promotion Title</label>
+                <input
+                  type="text"
+                  required
+                  placeholder="e.g., Weekend Discount on Aged Accounts"
+                  value={promoTitle}
+                  onChange={(e) => setPromoTitle(e.target.value)}
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-sm text-white"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">Promotion Message</label>
+                <textarea
+                  rows={3}
+                  required
+                  placeholder="Write the promotional update for clients..."
+                  value={promoMessage}
+                  onChange={(e) => setPromoMessage(e.target.value)}
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-sm text-white"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={sendingPromoNotification}
+                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-bold text-xs cursor-pointer"
+              >
+                {sendingPromoNotification && <Loader2 className="w-4 h-4 animate-spin" />}
+                <span>
+                  {sendingPromoNotification ? 'Publishing...' : 'Publish Promotion to Clients'}
+                </span>
+              </button>
+            </form>
+
+            <form
+              onSubmit={handleSendBroadcastEmail}
+              className="rounded-2xl bg-slate-900 border border-slate-800 p-4 sm:p-6 space-y-4 lg:col-span-2 min-w-0"
+            >
+              <div className="flex items-center gap-2">
+                <Send className="w-4 h-4 text-emerald-400 shrink-0" />
+                <h2 className="text-sm sm:text-base font-bold text-white">
+                  Send General Email to All Registered Clients
+                </h2>
+              </div>
+              <p className="text-xs text-slate-400">
+                Sends an email announcement to every registered client email address.
+              </p>
+
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">Email Subject</label>
+                <input
+                  type="text"
+                  required
+                  placeholder="e.g., New Aged Accounts Restocked on Social Vault"
+                  value={broadcastSubject}
+                  onChange={(e) => setBroadcastSubject(e.target.value)}
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-sm text-white"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">Email Message</label>
+                <textarea
+                  rows={4}
+                  required
+                  placeholder="Write your announcement to all registered clients..."
+                  value={broadcastBody}
+                  onChange={(e) => setBroadcastBody(e.target.value)}
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-sm text-white"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={sendingBroadcastEmail}
+                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-bold text-xs sm:text-sm cursor-pointer"
+              >
+                {sendingBroadcastEmail && <Loader2 className="w-4 h-4 animate-spin" />}
+                <span>
+                  {sendingBroadcastEmail ? 'Sending Emails...' : 'Send Email to All Clients'}
+                </span>
+              </button>
+            </form>
           </div>
         )}
       </main>

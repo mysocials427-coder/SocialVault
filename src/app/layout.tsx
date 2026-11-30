@@ -1,4 +1,4 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
 import "./globals.css";
 
@@ -19,6 +19,21 @@ export const metadata: Metadata = {
   },
   description:
     "Top up your wallet via MTN or Orange Money, choose your platform and account age, and get instant login credentials delivered directly to your vault.",
+  manifest: "/manifest.webmanifest",
+  appleWebApp: {
+    capable: true,
+    title: "SocialVault",
+    statusBarStyle: "black-translucent",
+  },
+  icons: {
+    icon: [
+      { url: "/icon-192.png", sizes: "192x192", type: "image/png" },
+      { url: "/icon-512.png", sizes: "512x512", type: "image/png" },
+    ],
+    apple: [
+      { url: "/apple-touch-icon.png", sizes: "180x180", type: "image/png" },
+    ],
+  },
   openGraph: {
     title: "SocialVault — Secured Social Media Accounts",
     description:
@@ -32,6 +47,10 @@ export const metadata: Metadata = {
     description:
       "Top up your wallet via MTN or Orange Money, choose your platform and account age, and get instant login credentials delivered directly to your vault.",
   },
+};
+
+export const viewport: Viewport = {
+  themeColor: "#020617",
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {

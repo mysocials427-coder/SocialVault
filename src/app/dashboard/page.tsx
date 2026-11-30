@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState, useCallback, Suspense } from 'react';
+import { useEffect, useState, useCallback, Suspense, useMemo } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { createClient } from '@/lib/supabase/client';
 import ForgotPasswordModal from '@/components/ForgotPasswordModal';
@@ -11,7 +11,7 @@ import {
   ShoppingBag,
   BookOpen,
   History,
-  Settings,
+  UserCircle2,
   LogOut,
   CheckCircle2,
   Copy,
@@ -29,9 +29,16 @@ import {
   Sun,
   User,
   KeyRound,
+  Bell,
+  HelpCircle,
+  Compass,
+  FileText,
+  ChevronRight,
+  Send,
+  Mail,
 } from 'lucide-react';
 
-// Replace with your Pro Social Vault WhatsApp number (country code + number, no '+' or spaces)
+// Replace with your Social Vault WhatsApp number (country code + number, no '+' or spaces)
 const SUPPORT_WHATSAPP_NUMBER = '237673275906';
 
 interface Profile {
@@ -40,6 +47,7 @@ interface Profile {
   full_name: string | null;
   role: string;
   wallet_balance: number;
+  notifications_enabled?: boolean | null;
 }
 
 interface Platform {
@@ -47,6 +55,7 @@ interface Platform {
   name: string;
   description?: string | null;
   is_active: boolean;
+  created_at?: string | null;
 }
 
 interface AgeTier {
@@ -55,6 +64,7 @@ interface AgeTier {
   label: string;
   price_xaf: number;
   description: string | null;
+  created_at?: string | null;
 }
 
 interface PurchasedAccount {
@@ -76,12 +86,39 @@ interface TransactionItem {
   metadata: Record<string, unknown> | null;
 }
 
+interface AdminBroadcastNotification {
+  id: string;
+  title: string;
+  message: string;
+  category?: 'promotion' | 'restock' | 'platform' | 'system';
+  created_at: string;
+}
+
+interface FeedNotification {
+  id: string;
+  title: string;
+  detail: string;
+  time: string;
+  timestamp: number;
+  kind: 'deposit' | 'purchase' | 'stock' | 'platform' | 'promotion' | 'account';
+}
+
 interface PurchasePopupData {
   account_id: string;
   platform: string;
   tier: string;
   credentials: Record<string, string>;
 }
+
+type ProfileSection =
+  | 'menu'
+  | 'manage-profile'
+  | 'password-security'
+  | 'notifications'
+  | 'history'
+  | 'terms'
+  | 'help-center'
+  | 'how-it-works';
 
 function ClientDashboardContent() {
   const router = useRouter();
@@ -94,10 +131,12 @@ function ClientDashboardContent() {
   const [stockCounts, setStockCounts] = useState<Record<string, number>>({});
   const [library, setLibrary] = useState<PurchasedAccount[]>([]);
   const [transactions, setTransactions] = useState<TransactionItem[]>([]);
+  const [broadcasts, setBroadcasts] = useState<AdminBroadcastNotification[]>([]);
 
   const [selectedPlatformId, setSelectedPlatformId] = useState<string>('');
   const [selectedTierId, setSelectedTierId] = useState<string>('');
-  const [activeTab, setActiveTab] = useState<'store' | 'library' | 'transactions' | 'settings'>('store');
+  const [activeTab, setActiveTab] = useState<'store' | 'library' | 'profile'>('store');
+  const [profileSection, setProfileSection] = useState<ProfileSection>('menu');
 
   const [loading, setLoading] = useState(true);
   const [buying, setBuying] = useState(false);
@@ -105,24 +144,32 @@ function ClientDashboardContent() {
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [bannerSuccess, setBannerSuccess] = useState<string | null>(null);
 
+  // Notification bell dropdown & toggle state
+  const [bellOpen, setBellOpen] = useState(false);
+  const [notificationsEnabled, setNotificationsEnabled] = useState(true);
+  const [lastSeenBellAt, setLastSeenBellAt] = useState<number>(0);
+
   // Top-up modal state
   const [topupModalOpen, setTopupModalOpen] = useState(false);
   const [topupAmount, setTopupAmount] = useState<string>('2000');
   const [initiatingTopup, setInitiatingTopup] = useState(false);
 
-  // 24/7 WhatsApp support confirmation pop-up state
+  // 24/7 WhatsApp support modal state
   const [supportModalOpen, setSupportModalOpen] = useState(false);
 
   // Credential pop-up modal state
   const [purchasePopup, setPurchasePopup] = useState<PurchasePopupData | null>(null);
   const [copiedField, setCopiedField] = useState<string | null>(null);
 
-  // Settings tab state: theme, name, old+new+confirm password, and email-code forgot password modal
+  // Theme + Manage Profile (Name & Email)
   const [theme, setTheme] = useState<'dark' | 'light'>('dark');
   const [fullNameInput, setFullNameInput] = useState('');
-  const [savingName, setSavingName] = useState(false);
-  const [nameFeedback, setNameFeedback] = useState<string | null>(null);
+  const [emailInput, setEmailInput] = useState('');
+  const [savingProfileInfo, setSavingProfileInfo] = useState(false);
+  const [profileInfoFeedback, setProfileInfoFeedback] = useState<string | null>(null);
+  const [profileInfoError, setProfileInfoError] = useState<string | null>(null);
 
+  // Password & Security state
   const [oldPassword, setOldPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -134,6 +181,13 @@ function ClientDashboardContent() {
   const [passwordSuccess, setPasswordSuccess] = useState<string | null>(null);
   const [forgotModalOpen, setForgotModalOpen] = useState(false);
 
+  // Help Center support chat state
+  const [supportSubject, setSupportSubject] = useState('');
+  const [supportMessage, setSupportMessage] = useState('');
+  const [sendingSupport, setSendingSupport] = useState(false);
+  const [supportFeedback, setSupportFeedback] = useState<string | null>(null);
+  const [supportError, setSupportError] = useState<string | null>(null);
+
   const applyTheme = useCallback((nextTheme: 'dark' | 'light') => {
     const root = document.documentElement;
     if (nextTheme === 'dark') {
@@ -144,12 +198,22 @@ function ClientDashboardContent() {
   }, []);
 
   useEffect(() => {
-    const saved = localStorage.getItem('socialvault_theme');
-    if (saved === 'light' || saved === 'dark') {
-      setTheme(saved);
-      applyTheme(saved);
+    const savedTheme = localStorage.getItem('socialvault_theme');
+    if (savedTheme === 'light' || savedTheme === 'dark') {
+      setTheme(savedTheme);
+      applyTheme(savedTheme);
     } else {
       applyTheme('dark');
+    }
+
+    const savedNotifPref = localStorage.getItem('socialvault_notifications_enabled');
+    if (savedNotifPref !== null) {
+      setNotificationsEnabled(savedNotifPref === 'true');
+    }
+
+    const savedSeen = Number(localStorage.getItem('socialvault_bell_seen_at') || '0');
+    if (Number.isFinite(savedSeen)) {
+      setLastSeenBellAt(savedSeen);
     }
   }, [applyTheme]);
 
@@ -157,6 +221,19 @@ function ClientDashboardContent() {
     setTheme(nextTheme);
     localStorage.setItem('socialvault_theme', nextTheme);
     applyTheme(nextTheme);
+  };
+
+  const handleToggleNotifications = async () => {
+    const next = !notificationsEnabled;
+    setNotificationsEnabled(next);
+    localStorage.setItem('socialvault_notifications_enabled', String(next));
+
+    if (profile?.id) {
+      await supabase
+        .from('profiles')
+        .update({ notifications_enabled: next })
+        .eq('id', profile.id);
+    }
   };
 
   const loadDashboardData = useCallback(async () => {
@@ -176,6 +253,7 @@ function ClientDashboardContent() {
       { data: countsData },
       { data: libraryData },
       { data: txData },
+      { data: broadcastsData },
     ] = await Promise.all([
       supabase.from('profiles').select('*').eq('id', user.id).single(),
       supabase.from('platforms').select('*').eq('is_active', true).order('name'),
@@ -192,12 +270,18 @@ function ClientDashboardContent() {
         .select('*')
         .eq('user_id', user.id)
         .order('created_at', { ascending: false })
+        .limit(30),
+      supabase
+        .from('admin_notifications')
+        .select('*')
+        .order('created_at', { ascending: false })
         .limit(20),
     ]);
 
     if (profileData) {
       const normalizedProfile: Profile = {
         ...profileData,
+        email: user.email || profileData.email,
         wallet_balance: Number(profileData.wallet_balance || 0),
       };
       setProfile(normalizedProfile);
@@ -206,6 +290,10 @@ function ClientDashboardContent() {
           (user.user_metadata?.full_name as string | undefined) ||
           ''
       );
+      setEmailInput(user.email || normalizedProfile.email || '');
+      if (typeof normalizedProfile.notifications_enabled === 'boolean') {
+        setNotificationsEnabled(normalizedProfile.notifications_enabled);
+      }
     }
 
     const activePlatforms = (platformsData || []) as Platform[];
@@ -216,12 +304,24 @@ function ClientDashboardContent() {
 
     const countMap: Record<string, number> = {};
     for (const row of (countsData || []) as { age_tier_id: string; available_count: number }[]) {
-      countMap[row.age_tier_id] = Math.max(0, Number(row.available_count || 0));
+      const nextCount = Math.max(0, Number(row.available_count || 0));
+      countMap[row.age_tier_id] = nextCount;
+
+      const prevStockKey = `socialvault_prev_stock_${row.age_tier_id}`;
+      const prevRaw = localStorage.getItem(prevStockKey);
+      if (prevRaw !== null && Number(prevRaw) <= 0 && nextCount > 0) {
+        const restockKey = `socialvault_restock_alert_${row.age_tier_id}_${nextCount}`;
+        if (!localStorage.getItem(restockKey)) {
+          localStorage.setItem(restockKey, new Date().toISOString());
+        }
+      }
+      localStorage.setItem(prevStockKey, String(nextCount));
     }
     setStockCounts(countMap);
 
     setLibrary((libraryData || []) as unknown as PurchasedAccount[]);
     setTransactions((txData || []) as TransactionItem[]);
+    setBroadcasts((broadcastsData || []) as AdminBroadcastNotification[]);
 
     if (activePlatforms.length > 0) {
       setSelectedPlatformId((prev) =>
@@ -289,11 +389,146 @@ function ClientDashboardContent() {
   const isPurchaseButtonDisabled =
     !selectedTier || isOutOfStock || hasInsufficientBalance || buying;
 
+  const allNotifications = useMemo<FeedNotification[]>(() => {
+    const items: FeedNotification[] = [];
+
+    for (const tx of transactions) {
+      const ts = new Date(tx.created_at).getTime() || Date.now();
+      if (tx.type === 'topup') {
+        items.push({
+          id: `tx-${tx.id}`,
+          title: tx.status === 'successful' ? 'Deposit / Top-Up Confirmed' : `Deposit ${tx.status}`,
+          detail: `${Number(tx.amount_xaf).toLocaleString()} XAF via Fapshi`,
+          time: new Date(tx.created_at).toLocaleString(),
+          timestamp: ts,
+          kind: 'deposit',
+        });
+      } else {
+        items.push({
+          id: `tx-${tx.id}`,
+          title: 'Account Purchase Completed',
+          detail: `${Number(tx.amount_xaf).toLocaleString()} XAF deducted — saved in My Library`,
+          time: new Date(tx.created_at).toLocaleString(),
+          timestamp: ts,
+          kind: 'purchase',
+        });
+      }
+    }
+
+    for (const p of platforms) {
+      const matchingTiers = ageTiers.filter((t) => t.platform_id === p.id);
+      const agesSummary =
+        matchingTiers.length > 0
+          ? matchingTiers
+              .map(
+                (t) =>
+                  `${t.label} (${Number(t.price_xaf).toLocaleString()} XAF, ${Math.max(
+                    0,
+                    Number(stockCounts[t.id] ?? 0)
+                  )} left)`
+              )
+              .join(' • ')
+          : 'No age tiers added yet';
+
+      const createdTs = p.created_at ? new Date(p.created_at).getTime() : Date.now();
+      items.push({
+        id: `platform-${p.id}`,
+        title: `Platform Available: ${p.name}`,
+        detail: agesSummary,
+        time: p.created_at ? new Date(p.created_at).toLocaleString() : 'Active catalog',
+        timestamp: createdTs,
+        kind: 'platform',
+      });
+    }
+
+    for (const tier of ageTiers) {
+      const count = Math.max(0, Number(stockCounts[tier.id] ?? 0));
+      const platName = platforms.find((p) => p.id === tier.platform_id)?.name || 'Platform';
+      if (count > 0) {
+        const tierTs = tier.created_at ? new Date(tier.created_at).getTime() : Date.now();
+        items.push({
+          id: `stock-${tier.id}`,
+          title: `In Stock: ${platName} — ${tier.label}`,
+          detail: `${count} account(s) available at ${Number(tier.price_xaf).toLocaleString()} XAF`,
+          time: tier.created_at ? new Date(tier.created_at).toLocaleString() : 'Live stock',
+          timestamp: tierTs,
+          kind: 'stock',
+        });
+      }
+    }
+
+    for (const b of broadcasts) {
+      const ts = new Date(b.created_at).getTime() || Date.now();
+      items.push({
+        id: `broadcast-${b.id}`,
+        title: b.title || 'Promotion & Update',
+        detail: b.message,
+        time: new Date(b.created_at).toLocaleString(),
+        timestamp: ts,
+        kind: 'promotion',
+      });
+    }
+
+    try {
+      const localActivity = JSON.parse(
+        localStorage.getItem('socialvault_account_activity') || '[]'
+      ) as { id: string; title: string; detail: string; timestamp: number }[];
+      for (const act of localActivity) {
+        items.push({
+          id: act.id,
+          title: act.title,
+          detail: act.detail,
+          time: new Date(act.timestamp).toLocaleString(),
+          timestamp: act.timestamp,
+          kind: 'account',
+        });
+      }
+    } catch {
+      // ignore storage parse error
+    }
+
+    return items.sort((a, b) => b.timestamp - a.timestamp);
+  }, [transactions, platforms, ageTiers, stockCounts, broadcasts]);
+
+  const recordAccountActivity = (title: string, detail: string) => {
+    try {
+      const prev = JSON.parse(
+        localStorage.getItem('socialvault_account_activity') || '[]'
+      ) as { id: string; title: string; detail: string; timestamp: number }[];
+      const next = [
+        {
+          id: `act-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          title,
+          detail,
+          timestamp: Date.now(),
+        },
+        ...prev,
+      ].slice(0, 50);
+      localStorage.setItem('socialvault_account_activity', JSON.stringify(next));
+    } catch {
+      // ignore storage error
+    }
+  };
+
+  const unreadBellCount = notificationsEnabled
+    ? allNotifications.filter((n) => n.timestamp > lastSeenBellAt).length
+    : 0;
+
+  const handleOpenBell = () => {
+    const nextOpen = !bellOpen;
+    setBellOpen(nextOpen);
+    if (nextOpen) {
+      const now = Date.now();
+      setLastSeenBellAt(now);
+      localStorage.setItem('socialvault_bell_seen_at', String(now));
+    }
+  };
+
   const handleProceedToWhatsAppSupport = () => {
     const cleanPhone = SUPPORT_WHATSAPP_NUMBER.replace(/\D/g, '');
     const clientIdentifier = profile?.email ? ` (${profile.email})` : '';
     const message = encodeURIComponent(
-      `Hello Pro Social Vault Support${clientIdentifier}, I need assistance with an account login or technical issue.`
+      `Hello Social Vault Support${clientIdentifier}, I need assistance with an account login or technical issue.`
     );
     const whatsappUrl = `https://wa.me/${cleanPhone}?text=${message}`;
     setSupportModalOpen(false);
@@ -374,40 +609,80 @@ function ClientDashboardContent() {
     setTimeout(() => setCopiedField(null), 1800);
   };
 
-  const handleNameSave = async (e: React.FormEvent) => {
+  const handleProfileInfoSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    setNameFeedback(null);
+    setProfileInfoFeedback(null);
+    setProfileInfoError(null);
+
     const cleanedName = fullNameInput.trim();
+    const cleanedEmail = emailInput.trim().toLowerCase();
+
     if (!cleanedName) {
-      setNameFeedback('Please enter a display name.');
+      setProfileInfoError('Please enter your name.');
       return;
     }
 
-    setSavingName(true);
+    if (!cleanedEmail || !cleanedEmail.includes('@')) {
+      setProfileInfoError('Please enter a valid email address.');
+      return;
+    }
+
+    setSavingProfileInfo(true);
     try {
       const {
         data: { user },
       } = await supabase.auth.getUser();
 
-      const { error: authErr } = await supabase.auth.updateUser({
-        data: { full_name: cleanedName },
-      });
+      const currentEmail = (user?.email || profile?.email || '').toLowerCase();
+      const emailChanged = Boolean(cleanedEmail && cleanedEmail !== currentEmail);
 
+      const updatePayload: { full_name?: string; email?: string; data?: { full_name: string } } = {
+        data: { full_name: cleanedName },
+      };
+      if (emailChanged) {
+        updatePayload.email = cleanedEmail;
+      }
+
+      const { error: authErr } = await supabase.auth.updateUser(updatePayload);
       if (authErr) {
-        setNameFeedback(authErr.message);
+        setProfileInfoError(authErr.message);
         return;
       }
 
       if (user) {
-        await supabase.from('profiles').update({ full_name: cleanedName }).eq('id', user.id);
-        setProfile((prev) => (prev ? { ...prev, full_name: cleanedName } : prev));
+        const profileUpdate: { full_name: string; email?: string } = { full_name: cleanedName };
+        if (!emailChanged) {
+          profileUpdate.email = cleanedEmail;
+        }
+        await supabase.from('profiles').update(profileUpdate).eq('id', user.id);
       }
 
-      setNameFeedback('Name updated successfully.');
+      setProfile((prev) =>
+        prev
+          ? {
+              ...prev,
+              full_name: cleanedName,
+              email: !emailChanged ? cleanedEmail : prev.email,
+            }
+          : prev
+      );
+
+      if (emailChanged) {
+        recordAccountActivity(
+          'Profile Modified',
+          `Name updated to "${cleanedName}" and email change requested to ${cleanedEmail}.`
+        );
+        setProfileInfoFeedback(
+          `Name saved. Check ${cleanedEmail} to confirm your new email—once confirmed, sign in with ${cleanedEmail} instead of ${currentEmail}.`
+        );
+      } else {
+        recordAccountActivity('Profile Modified', `Display name updated to "${cleanedName}".`);
+        setProfileInfoFeedback('Profile updated successfully.');
+      }
     } catch {
-      setNameFeedback('Could not update your name.');
+      setProfileInfoError('Could not update your profile.');
     } finally {
-      setSavingName(false);
+      setSavingProfileInfo(false);
     }
   };
 
@@ -453,18 +728,16 @@ function ClientDashboardContent() {
         return;
       }
 
-      // 1. Verify old password before allowing any change
       const { error: verifyErr } = await supabase.auth.signInWithPassword({
         email: userEmail,
         password: oldPassword,
       });
 
       if (verifyErr) {
-        setPasswordError('Wrong password — your old password is incorrect.');
+        setPasswordError('Wrong password — your current password is incorrect.');
         return;
       }
 
-      // 2. Replace password in Supabase Auth database so only the new password works
       const { error: updateErr } = await supabase.auth.updateUser({
         password: newPassword,
       });
@@ -477,13 +750,60 @@ function ClientDashboardContent() {
       setOldPassword('');
       setNewPassword('');
       setConfirmPassword('');
+      recordAccountActivity(
+        'Password Changed',
+        'Your account password was updated. Only the new password is active.'
+      );
       setPasswordSuccess(
-        'Password saved to your account. You can now log in only with your new password—your old password will no longer work.'
+        'Password updated. You must now sign in with your new password—your old password will no longer work.'
       );
     } catch {
       setPasswordError('Could not update your password.');
     } finally {
       setSavingPassword(false);
+    }
+  };
+
+  const handleSupportSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSupportFeedback(null);
+    setSupportError(null);
+
+    const cleanedSubject = supportSubject.trim() || 'Client Support Request';
+    const cleanedMessage = supportMessage.trim();
+
+    if (!cleanedMessage) {
+      setSupportError('Please write your message before sending.');
+      return;
+    }
+
+    setSendingSupport(true);
+    try {
+      const res = await fetch('/api/support/message', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          subject: cleanedSubject,
+          message: cleanedMessage,
+          clientEmail: profile?.email || '',
+          clientName: profile?.full_name || '',
+        }),
+      });
+
+      const data = await res.json();
+      if (!res.ok) {
+        setSupportError(data?.message || 'Could not send message to admin.');
+        return;
+      }
+
+      setSupportSubject('');
+      setSupportMessage('');
+      recordAccountActivity('Support Message Sent', `Sent "${cleanedSubject}" to Social Vault support.`);
+      setSupportFeedback('Your message has been sent to the admin email.');
+    } catch {
+      setSupportError('Network error while sending support message.');
+    } finally {
+      setSendingSupport(false);
     }
   };
 
@@ -505,7 +825,6 @@ function ClientDashboardContent() {
   const isDark = theme === 'dark';
   const displayName = profile?.full_name || profile?.email?.split('@')[0] || 'Client';
 
-  // Muted, low-glare daylight surfaces with high-contrast deep emerald text
   const surfaceCanvas = isDark ? 'bg-slate-950 text-slate-100' : 'bg-[#d8d4cc] text-[#18181b]';
   const surfaceHeader = isDark
     ? 'border-slate-800 bg-slate-900/85'
@@ -528,7 +847,7 @@ function ClientDashboardContent() {
 
   return (
     <div className={`min-h-screen overflow-x-hidden transition-colors ${surfaceCanvas}`}>
-      {/* Top Navbar */}
+      {/* Top Navbar with Wallet + Notification Bell + Logout */}
       <header className={`border-b backdrop-blur sticky top-0 z-20 ${surfaceHeader}`}>
         <div className="max-w-6xl mx-auto px-3 sm:px-6 min-h-16 py-2 flex flex-wrap items-center justify-between gap-2 sm:gap-4">
           <div className="flex items-center gap-2 font-bold text-base sm:text-lg min-w-0">
@@ -539,7 +858,7 @@ function ClientDashboardContent() {
             </span>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-2 shrink-0 relative">
             <div className={`flex items-center gap-1.5 sm:gap-2 border px-2.5 sm:px-3.5 py-1.5 rounded-xl ${surfaceSubtle}`}>
               <Wallet className={`w-4 h-4 shrink-0 ${textAccent}`} />
               <span className={`text-xs hidden sm:inline ${textMuted}`}>Balance:</span>
@@ -547,6 +866,21 @@ function ClientDashboardContent() {
                 {walletBalance.toLocaleString()} XAF
               </span>
             </div>
+
+            {/* Notification Bell */}
+            <button
+              type="button"
+              onClick={handleOpenBell}
+              aria-label="Notifications"
+              className={`relative p-2 rounded-xl border transition cursor-pointer shrink-0 ${buttonSecondary}`}
+            >
+              <Bell className="w-4 h-4" />
+              {unreadBellCount > 0 && (
+                <span className="absolute -top-1 -right-1 min-w-4 h-4 px-1 rounded-full bg-emerald-500 text-slate-950 text-[10px] font-extrabold flex items-center justify-center">
+                  {unreadBellCount > 9 ? '9+' : unreadBellCount}
+                </span>
+              )}
+            </button>
 
             <button
               type="button"
@@ -557,6 +891,47 @@ function ClientDashboardContent() {
             >
               <LogOut className="w-4 h-4" />
             </button>
+
+            {/* Bell Popover */}
+            {bellOpen && (
+              <div
+                className={`absolute right-0 top-12 w-80 sm:w-96 max-h-[75vh] overflow-y-auto rounded-2xl border p-4 shadow-xl z-40 space-y-3 ${
+                  isDark ? 'bg-slate-900 border-slate-700' : 'bg-[#e5e1d8] border-[#b7b0a2]'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-sm font-bold">Latest Updates</span>
+                  <button
+                    type="button"
+                    onClick={() => setBellOpen(false)}
+                    className="p-1 rounded-lg hover:opacity-75 cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                {!notificationsEnabled ? (
+                  <p className={`text-xs py-4 text-center ${textMuted}`}>
+                    Notifications are currently turned off. Enable them under Profile &gt; Notifications.
+                  </p>
+                ) : allNotifications.length === 0 ? (
+                  <p className={`text-xs py-4 text-center ${textMuted}`}>No updates yet.</p>
+                ) : (
+                  <div className="space-y-2">
+                    {allNotifications.slice(0, 12).map((n) => (
+                      <div
+                        key={n.id}
+                        className={`rounded-xl border p-3 text-xs space-y-1 ${surfaceSubtle}`}
+                      >
+                        <div className={`font-bold ${textAccentStrong}`}>{n.title}</div>
+                        <div className="break-words">{n.detail}</div>
+                        <div className={`text-[11px] ${textMuted}`}>{n.time}</div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
       </header>
@@ -643,37 +1018,75 @@ function ClientDashboardContent() {
           </div>
         )}
 
-        {/* Navigation Tabs */}
-        <div className={`flex items-center gap-2 overflow-x-auto pb-2 border-b ${isDark ? 'border-slate-800' : 'border-[#c4beb2]'}`}>
+        {/* Primary Tabs: Responsive Rounded Square Tiles on Mobile, Inline Bar on Desktop */}
+        <div
+          className={`grid grid-cols-3 gap-2.5 sm:flex sm:items-center sm:gap-2 pb-3 border-b ${
+            isDark ? 'border-slate-800' : 'border-[#c4beb2]'
+          }`}
+        >
           {(
             [
-              { id: 'store', label: 'Buy Accounts', icon: ShoppingBag },
-              { id: 'library', label: `My Library (${library.length})`, icon: BookOpen },
-              { id: 'transactions', label: 'Transactions', icon: History },
-              { id: 'settings', label: 'Settings', icon: Settings },
+              {
+                id: 'store',
+                label: 'Buy Accounts',
+                shortLabel: 'Buy',
+                icon: ShoppingBag,
+                badge: null,
+              },
+              {
+                id: 'library',
+                label: `My Library (${library.length})`,
+                shortLabel: 'Library',
+                icon: BookOpen,
+                badge: library.length,
+              },
+              {
+                id: 'profile',
+                label: 'Profile',
+                shortLabel: 'Profile',
+                icon: UserCircle2,
+                badge: null,
+              },
             ] as const
-          ).map(({ id, label, icon: Icon }) => (
-            <button
-              key={id}
-              type="button"
-              onClick={() => setActiveTab(id)}
-              className={`inline-flex items-center gap-2 px-3.5 sm:px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold transition cursor-pointer shrink-0 border ${
-                activeTab === id
-                  ? 'bg-emerald-500 text-slate-950 border-emerald-500'
-                  : buttonSecondary
-              }`}
-            >
-              <Icon className="w-4 h-4" />
-              <span>{label}</span>
-            </button>
-          ))}
+          ).map(({ id, label, shortLabel, icon: Icon, badge }) => {
+            const isSelected = activeTab === id;
+            return (
+              <button
+                key={id}
+                type="button"
+                onClick={() => {
+                  setActiveTab(id);
+                  if (id === 'profile') setProfileSection('menu');
+                }}
+                className={`relative flex flex-col sm:flex-row items-center justify-center gap-1.5 sm:gap-2 p-3 sm:px-4 sm:py-2.5 rounded-2xl sm:rounded-xl text-xs sm:text-sm font-semibold transition cursor-pointer border min-h-[72px] sm:min-h-0 text-center ${
+                  isSelected
+                    ? 'bg-emerald-500 text-slate-950 border-emerald-500 shadow-sm'
+                    : buttonSecondary
+                }`}
+              >
+                {badge !== null && (
+                  <span
+                    className={`sm:hidden absolute top-1.5 right-1.5 min-w-4 h-4 px-1 rounded-full text-[10px] font-extrabold flex items-center justify-center ${
+                      isSelected
+                        ? 'bg-slate-950 text-emerald-400'
+                        : 'bg-emerald-500/20 text-emerald-400'
+                    }`}
+                  >
+                    {badge}
+                  </span>
+                )}
+                <Icon className="w-5 h-5 sm:w-4 sm:h-4 shrink-0" />
+                <span className="sm:hidden leading-tight">{shortLabel}</span>
+                <span className="hidden sm:inline">{label}</span>
+              </button>
+            );
+          })}
         </div>
 
         {/* TAB 1: STORE */}
         {activeTab === 'store' && (
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 items-start">
             <div className="lg:col-span-2 space-y-5 sm:space-y-6 min-w-0">
-              {/* Step 1: Select Social Media Platform */}
               <div className={`rounded-2xl border p-4 sm:p-6 ${surfaceCard}`}>
                 <h2 className="text-sm sm:text-base font-bold mb-1">
                   1. Choose Social Media Platform
@@ -714,7 +1127,6 @@ function ClientDashboardContent() {
                 )}
               </div>
 
-              {/* Step 2: Select Account Age Tier */}
               <div className={`rounded-2xl border p-4 sm:p-6 ${surfaceCard}`}>
                 <h2 className="text-sm sm:text-base font-bold mb-1">
                   2. Select Account Age
@@ -745,7 +1157,9 @@ function ClientDashboardContent() {
                         >
                           <div className="flex items-start justify-between gap-2">
                             <span className="font-bold text-sm break-words">{tier.label}</span>
-                            <span className={`text-xs sm:text-sm font-extrabold whitespace-nowrap shrink-0 ${textAccentStrong}`}>
+                            <span
+                              className={`text-xs sm:text-sm font-extrabold whitespace-nowrap shrink-0 ${textAccentStrong}`}
+                            >
                               {Number(tier.price_xaf).toLocaleString()} XAF
                             </span>
                           </div>
@@ -760,7 +1174,9 @@ function ClientDashboardContent() {
                                 {count} available
                               </span>
                             ) : (
-                              <span className="text-red-700 dark:text-red-400 font-semibold">0 in stock</span>
+                              <span className="text-red-700 dark:text-red-400 font-semibold">
+                                0 in stock
+                              </span>
                             )}
                           </div>
                         </button>
@@ -771,11 +1187,16 @@ function ClientDashboardContent() {
               </div>
             </div>
 
-            {/* Step 3: Order Summary & Instant Purchase */}
-            <aside className={`rounded-2xl border p-4 sm:p-6 lg:sticky lg:top-24 space-y-4 sm:space-y-5 min-w-0 ${surfaceCard}`}>
+            <aside
+              className={`rounded-2xl border p-4 sm:p-6 lg:sticky lg:top-24 space-y-4 sm:space-y-5 min-w-0 ${surfaceCard}`}
+            >
               <h2 className="text-base font-bold">Order Summary</h2>
 
-              <div className={`space-y-2.5 sm:space-y-3 text-xs sm:text-sm border-b pb-4 ${isDark ? 'border-slate-800' : 'border-[#c7c1b5]'}`}>
+              <div
+                className={`space-y-2.5 sm:space-y-3 text-xs sm:text-sm border-b pb-4 ${
+                  isDark ? 'border-slate-800' : 'border-[#c7c1b5]'
+                }`}
+              >
                 <div className="flex items-center justify-between gap-2">
                   <span className={textMuted}>Platform</span>
                   <span className="font-semibold text-right break-words">
@@ -800,7 +1221,11 @@ function ClientDashboardContent() {
                     {selectedTier ? `${selectedTierStock} in stock` : '0 in stock'}
                   </span>
                 </div>
-                <div className={`flex items-center justify-between gap-2 pt-2 border-t text-sm sm:text-base ${isDark ? 'border-slate-800/80' : 'border-[#c7c1b5]'}`}>
+                <div
+                  className={`flex items-center justify-between gap-2 pt-2 border-t text-sm sm:text-base ${
+                    isDark ? 'border-slate-800/80' : 'border-[#c7c1b5]'
+                  }`}
+                >
                   <span className="font-semibold">Total</span>
                   <span className={`font-extrabold whitespace-nowrap ${textAccentStrong}`}>
                     {selectedTier ? `${tierPrice.toLocaleString()} XAF` : '0 XAF'}
@@ -808,7 +1233,9 @@ function ClientDashboardContent() {
                 </div>
               </div>
 
-              <div className={`rounded-xl border p-3 sm:p-3.5 flex items-center justify-between gap-2 text-xs ${surfaceSubtle}`}>
+              <div
+                className={`rounded-xl border p-3 sm:p-3.5 flex items-center justify-between gap-2 text-xs ${surfaceSubtle}`}
+              >
                 <span className={textMuted}>Your Wallet Balance</span>
                 <span className="font-bold whitespace-nowrap">
                   {walletBalance.toLocaleString()} XAF
@@ -878,13 +1305,22 @@ function ClientDashboardContent() {
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 {library.map((item) => (
-                  <div key={item.id} className={`rounded-2xl border p-4 sm:p-5 space-y-3 min-w-0 ${surfaceCard}`}>
-                    <div className={`flex flex-wrap items-center justify-between gap-2 border-b pb-3 ${isDark ? 'border-slate-800' : 'border-[#c7c1b5]'}`}>
+                  <div
+                    key={item.id}
+                    className={`rounded-2xl border p-4 sm:p-5 space-y-3 min-w-0 ${surfaceCard}`}
+                  >
+                    <div
+                      className={`flex flex-wrap items-center justify-between gap-2 border-b pb-3 ${
+                        isDark ? 'border-slate-800' : 'border-[#c7c1b5]'
+                      }`}
+                    >
                       <div className="flex flex-wrap items-center gap-2 min-w-0">
                         <span className="font-bold text-sm sm:text-base break-words">
                           {item.platforms?.name || 'Social Account'}
                         </span>
-                        <span className={`text-xs px-2.5 py-0.5 rounded-full bg-emerald-500/18 border border-[#065f46]/35 dark:border-emerald-500/30 font-semibold ${textAccentStrong}`}>
+                        <span
+                          className={`text-xs px-2.5 py-0.5 rounded-full bg-emerald-500/18 border border-[#065f46]/35 dark:border-emerald-500/30 font-semibold ${textAccentStrong}`}
+                        >
                           {item.age_tiers?.label || 'Aged'}
                         </span>
                       </div>
@@ -927,239 +1363,541 @@ function ClientDashboardContent() {
           </div>
         )}
 
-        {/* TAB 3: TRANSACTIONS */}
-        {activeTab === 'transactions' && (
-          <div className={`rounded-2xl border overflow-hidden ${surfaceCard}`}>
-            <div className={`p-4 sm:p-5 border-b ${isDark ? 'border-slate-800' : 'border-[#c7c1b5]'}`}>
-              <h2 className="text-sm sm:text-base font-bold">Wallet & Purchase History</h2>
-            </div>
-            {transactions.length === 0 ? (
-              <div className={`p-8 text-center text-sm ${textMuted}`}>No transactions yet.</div>
-            ) : (
-              <div className={`divide-y ${isDark ? 'divide-slate-800/80' : 'divide-[#c7c1b5]'}`}>
-                {transactions.map((tx) => (
+        {/* TAB 3: PROFILE HUB */}
+        {activeTab === 'profile' && (
+          <div className="max-w-3xl mx-auto space-y-5">
+            {profileSection !== 'menu' && (
+              <button
+                type="button"
+                onClick={() => setProfileSection('menu')}
+                className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border text-xs font-semibold cursor-pointer ${buttonSecondary}`}
+              >
+                <span>&larr; Back to Profile</span>
+              </button>
+            )}
+
+            {profileSection === 'menu' && (
+              <div className="space-y-5">
+                <div
+                  className={`rounded-2xl border p-4 sm:p-5 flex items-center gap-4 ${surfaceCard}`}
+                >
                   <div
-                    key={tx.id}
-                    className="px-4 sm:px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 sm:gap-4 text-xs sm:text-sm"
+                    className={`w-14 h-14 rounded-2xl border flex items-center justify-center shrink-0 ${surfaceSubtle}`}
                   >
-                    <div className="min-w-0">
-                      <div className="font-semibold capitalize">
-                        {tx.type === 'topup' ? 'Wallet Top-up (Fapshi)' : 'Account Purchase'}
-                      </div>
-                      <div className={`text-xs ${textMuted}`}>
-                        {new Date(tx.created_at).toLocaleString()}
-                      </div>
-                    </div>
-                    <div className="sm:text-right shrink-0">
-                      <div className={`font-bold ${tx.type === 'topup' ? textAccentStrong : ''}`}>
-                        {tx.type === 'topup' ? '+' : '-'}
-                        {Number(tx.amount_xaf).toLocaleString()} XAF
-                      </div>
-                      <div
-                        className={`text-xs capitalize font-semibold ${
-                          tx.status === 'successful'
-                            ? textAccentStrong
-                            : tx.status === 'failed'
-                              ? 'text-red-700 dark:text-red-400'
-                              : 'text-amber-800 dark:text-amber-400'
-                        }`}
-                      >
-                        {tx.status}
-                      </div>
-                    </div>
+                    <User className={`w-7 h-7 ${textAccentStrong}`} />
                   </div>
-                ))}
+                  <div className="min-w-0 flex-1">
+                    <h2 className="text-lg sm:text-xl font-extrabold truncate">{displayName}</h2>
+                    <p className={`text-xs sm:text-sm truncate ${textMuted}`}>{profile?.email}</p>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => handleThemeChange('dark')}
+                      className={`p-2 rounded-xl border cursor-pointer ${
+                        isDark ? 'bg-emerald-500 text-slate-950 border-emerald-500' : buttonSecondary
+                      }`}
+                      title="Dark Mode"
+                    >
+                      <Moon className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleThemeChange('light')}
+                      className={`p-2 rounded-xl border cursor-pointer ${
+                        !isDark ? 'bg-emerald-500 text-slate-950 border-emerald-500' : buttonSecondary
+                      }`}
+                      title="Light Mode"
+                    >
+                      <Sun className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="space-y-2">
+                  <h3 className={`text-xs font-bold uppercase tracking-wider px-1 ${textMuted}`}>
+                    Account
+                  </h3>
+                  <div
+                    className={`rounded-2xl border overflow-hidden divide-y ${surfaceCard} ${
+                      isDark ? 'divide-slate-800' : 'divide-[#c7c1b5]'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setProfileSection('manage-profile')}
+                      className="w-full px-4 sm:px-5 py-4 flex items-center justify-between gap-3 text-left hover:opacity-85 cursor-pointer"
+                    >
+                      <span className="flex items-center gap-3 font-semibold text-sm">
+                        <User className="w-4 h-4 shrink-0" />
+                        <span>Manage Profile</span>
+                      </span>
+                      <ChevronRight className={`w-4 h-4 shrink-0 ${textMuted}`} />
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setProfileSection('password-security')}
+                      className="w-full px-4 sm:px-5 py-4 flex items-center justify-between gap-3 text-left hover:opacity-85 cursor-pointer"
+                    >
+                      <span className="flex items-center gap-3 font-semibold text-sm">
+                        <KeyRound className="w-4 h-4 shrink-0" />
+                        <span>Password &amp; Security</span>
+                      </span>
+                      <ChevronRight className={`w-4 h-4 shrink-0 ${textMuted}`} />
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setProfileSection('notifications')}
+                      className="w-full px-4 sm:px-5 py-4 flex items-center justify-between gap-3 text-left hover:opacity-85 cursor-pointer"
+                    >
+                      <span className="flex items-center gap-3 font-semibold text-sm">
+                        <Bell className="w-4 h-4 shrink-0" />
+                        <span>Notifications</span>
+                      </span>
+                      <ChevronRight className={`w-4 h-4 shrink-0 ${textMuted}`} />
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setProfileSection('history')}
+                      className="w-full px-4 sm:px-5 py-4 flex items-center justify-between gap-3 text-left hover:opacity-85 cursor-pointer"
+                    >
+                      <span className="flex items-center gap-3 font-semibold text-sm">
+                        <History className="w-4 h-4 shrink-0" />
+                        <span>My History</span>
+                      </span>
+                      <ChevronRight className={`w-4 h-4 shrink-0 ${textMuted}`} />
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setProfileSection('terms')}
+                      className="w-full px-4 sm:px-5 py-4 flex items-center justify-between gap-3 text-left hover:opacity-85 cursor-pointer"
+                    >
+                      <span className="flex items-center gap-3 font-semibold text-sm">
+                        <FileText className="w-4 h-4 shrink-0" />
+                        <span>Terms &amp; Policies</span>
+                      </span>
+                      <ChevronRight className={`w-4 h-4 shrink-0 ${textMuted}`} />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="space-y-2">
+                  <h3 className={`text-xs font-bold uppercase tracking-wider px-1 ${textMuted}`}>
+                    Support
+                  </h3>
+                  <div
+                    className={`rounded-2xl border overflow-hidden divide-y ${surfaceCard} ${
+                      isDark ? 'divide-slate-800' : 'divide-[#c7c1b5]'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setProfileSection('help-center')}
+                      className="w-full px-4 sm:px-5 py-4 flex items-center justify-between gap-3 text-left hover:opacity-85 cursor-pointer"
+                    >
+                      <span className="flex items-center gap-3 font-semibold text-sm">
+                        <HelpCircle className="w-4 h-4 shrink-0" />
+                        <span>Help Center</span>
+                      </span>
+                      <ChevronRight className={`w-4 h-4 shrink-0 ${textMuted}`} />
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setProfileSection('how-it-works')}
+                      className="w-full px-4 sm:px-5 py-4 flex items-center justify-between gap-3 text-left hover:opacity-85 cursor-pointer"
+                    >
+                      <span className="flex items-center gap-3 font-semibold text-sm">
+                        <Compass className="w-4 h-4 shrink-0" />
+                        <span>How It Works</span>
+                      </span>
+                      <ChevronRight className={`w-4 h-4 shrink-0 ${textMuted}`} />
+                    </button>
+                  </div>
+                </div>
               </div>
             )}
-          </div>
-        )}
 
-        {/* TAB 4: SETTINGS */}
-        {activeTab === 'settings' && (
-          <div className={`rounded-2xl border p-4 sm:p-6 space-y-6 ${surfaceCard}`}>
-            <div>
-              <h2 className="text-lg sm:text-xl font-bold">Account Settings</h2>
-              <p className={`text-xs sm:text-sm ${textMuted}`}>
-                Update your name, change your password using your old password or a daily email code, and choose your theme.
-              </p>
-            </div>
-
-            {/* Theme Switcher */}
-            <div className={`rounded-xl border p-4 flex flex-wrap items-center justify-between gap-4 ${surfaceSubtle}`}>
-              <div>
-                <h3 className="text-sm font-semibold">Dashboard Theme</h3>
-                <p className={`text-xs ${textMuted}`}>
-                  Switch between Dark Mode and comfortable Light Mode.
-                </p>
-              </div>
-
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => handleThemeChange('dark')}
-                  className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold transition cursor-pointer border ${
-                    theme === 'dark'
-                      ? 'bg-emerald-500 text-slate-950 border-emerald-500'
-                      : buttonSecondary
-                  }`}
-                >
-                  <Moon className="w-3.5 h-3.5" />
-                  <span>Dark Mode</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleThemeChange('light')}
-                  className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold transition cursor-pointer border ${
-                    theme === 'light'
-                      ? 'bg-emerald-500 text-slate-950 border-emerald-500'
-                      : buttonSecondary
-                  }`}
-                >
-                  <Sun className="w-3.5 h-3.5" />
-                  <span>Light Mode</span>
-                </button>
-              </div>
-            </div>
-
-            {/* Change Display Name */}
-            <form onSubmit={handleNameSave} className={`rounded-xl border p-4 space-y-3 ${surfaceSubtle}`}>
-              <div className="flex items-center gap-2">
-                <User className={`w-4 h-4 ${textAccentStrong}`} />
-                <h3 className="text-sm font-semibold">Change Name</h3>
-              </div>
-
-              <input
-                type="text"
-                required
-                value={fullNameInput}
-                onChange={(e) => setFullNameInput(e.target.value)}
-                placeholder="Enter your name"
-                className={`w-full px-3.5 py-2.5 rounded-xl border text-sm focus:outline-none focus:border-[#065f46] dark:focus:border-emerald-500 ${surfaceInput}`}
-              />
-
-              {nameFeedback && (
-                <p className={`text-xs font-semibold ${textAccentStrong}`}>
-                  {nameFeedback}
-                </p>
-              )}
-
-              <button
-                type="submit"
-                disabled={savingName}
-                className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-60 text-slate-950 font-semibold text-xs cursor-pointer"
+            {profileSection === 'manage-profile' && (
+              <form
+                onSubmit={handleProfileInfoSave}
+                className={`rounded-2xl border p-4 sm:p-6 space-y-4 ${surfaceCard}`}
               >
-                {savingName && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                <span>{savingName ? 'Saving...' : 'Save Name'}</span>
-              </button>
-            </form>
+                <div>
+                  <h2 className="text-lg font-bold">Manage Profile</h2>
+                  <p className={`text-xs ${textMuted}`}>
+                    Update your display name or email address. When your email change is confirmed, you will sign in with your new email instead of your old one.
+                  </p>
+                </div>
 
-            {/* Change Password (Old Password + New Password + Confirm) or Forgot Password (Email Code) */}
-            <form onSubmit={handlePasswordUpdate} className={`rounded-xl border p-4 space-y-3 ${surfaceSubtle}`}>
-              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <label className="block text-xs font-semibold mb-1">Full Name</label>
+                  <input
+                    type="text"
+                    required
+                    value={fullNameInput}
+                    onChange={(e) => setFullNameInput(e.target.value)}
+                    placeholder="Enter your name"
+                    className={`w-full px-3.5 py-2.5 rounded-xl border text-sm focus:outline-none focus:border-[#065f46] dark:focus:border-emerald-500 ${surfaceInput}`}
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold mb-1">Email Address</label>
+                  <input
+                    type="email"
+                    required
+                    value={emailInput}
+                    onChange={(e) => setEmailInput(e.target.value)}
+                    placeholder="you@example.com"
+                    className={`w-full px-3.5 py-2.5 rounded-xl border text-sm focus:outline-none focus:border-[#065f46] dark:focus:border-emerald-500 ${surfaceInput}`}
+                  />
+                </div>
+
+                {profileInfoError && (
+                  <p className="text-xs font-semibold text-red-700 dark:text-red-400">
+                    {profileInfoError}
+                  </p>
+                )}
+                {profileInfoFeedback && (
+                  <p className={`text-xs font-semibold ${textAccentStrong}`}>{profileInfoFeedback}</p>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={savingProfileInfo}
+                  className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-60 text-slate-950 font-bold text-xs cursor-pointer"
+                >
+                  {savingProfileInfo && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  <span>{savingProfileInfo ? 'Saving...' : 'Save Profile Changes'}</span>
+                </button>
+              </form>
+            )}
+
+            {profileSection === 'password-security' && (
+              <form
+                onSubmit={handlePasswordUpdate}
+                className={`rounded-2xl border p-4 sm:p-6 space-y-4 ${surfaceCard}`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h2 className="text-lg font-bold">Password &amp; Security</h2>
+                    <p className={`text-xs ${textMuted}`}>
+                      Change your password or use Forgot Password to get a 6-digit email verification code.
+                    </p>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => setForgotModalOpen(true)}
+                    className={`text-xs font-bold hover:underline cursor-pointer ${textAccentStrong}`}
+                  >
+                    Forgot Password? (Send Email Code)
+                  </button>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold mb-1">Current Password</label>
+                  <div className="relative">
+                    <input
+                      type={showOldPassword ? 'text' : 'password'}
+                      required
+                      value={oldPassword}
+                      onChange={(e) => setOldPassword(e.target.value)}
+                      placeholder="Enter your current password"
+                      className={`w-full pl-3.5 pr-11 py-2.5 rounded-xl border text-sm focus:outline-none focus:border-[#065f46] dark:focus:border-emerald-500 ${surfaceInput}`}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowOldPassword((prev) => !prev)}
+                      aria-label="Toggle current password visibility"
+                      className={`absolute right-3 top-1/2 -translate-y-1/2 cursor-pointer ${textMuted}`}
+                    >
+                      {showOldPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold mb-1">New Password</label>
+                  <div className="relative">
+                    <input
+                      type={showNewPassword ? 'text' : 'password'}
+                      required
+                      minLength={6}
+                      value={newPassword}
+                      onChange={(e) => setNewPassword(e.target.value)}
+                      placeholder="Enter new password"
+                      className={`w-full pl-3.5 pr-11 py-2.5 rounded-xl border text-sm focus:outline-none focus:border-[#065f46] dark:focus:border-emerald-500 ${surfaceInput}`}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowNewPassword((prev) => !prev)}
+                      aria-label="Toggle new password visibility"
+                      className={`absolute right-3 top-1/2 -translate-y-1/2 cursor-pointer ${textMuted}`}
+                    >
+                      {showNewPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold mb-1">Confirm New Password</label>
+                  <div className="relative">
+                    <input
+                      type={showConfirmPassword ? 'text' : 'password'}
+                      required
+                      minLength={6}
+                      value={confirmPassword}
+                      onChange={(e) => setConfirmPassword(e.target.value)}
+                      placeholder="Re-enter new password"
+                      className={`w-full pl-3.5 pr-11 py-2.5 rounded-xl border text-sm focus:outline-none focus:border-[#065f46] dark:focus:border-emerald-500 ${surfaceInput}`}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowConfirmPassword((prev) => !prev)}
+                      aria-label="Toggle confirm password visibility"
+                      className={`absolute right-3 top-1/2 -translate-y-1/2 cursor-pointer ${textMuted}`}
+                    >
+                      {showConfirmPassword ? (
+                        <EyeOff className="w-4 h-4" />
+                      ) : (
+                        <Eye className="w-4 h-4" />
+                      )}
+                    </button>
+                  </div>
+                </div>
+
+                {passwordError && (
+                  <p className="text-xs font-semibold text-red-700 dark:text-red-400">
+                    {passwordError}
+                  </p>
+                )}
+                {passwordSuccess && (
+                  <p className={`text-xs font-semibold ${textAccentStrong}`}>{passwordSuccess}</p>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={savingPassword}
+                  className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-60 text-slate-950 font-bold text-xs cursor-pointer"
+                >
+                  {savingPassword && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  <span>{savingPassword ? 'Updating...' : 'Update Password'}</span>
+                </button>
+              </form>
+            )}
+
+            {profileSection === 'notifications' && (
+              <div className={`rounded-2xl border p-4 sm:p-6 space-y-4 ${surfaceCard}`}>
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h2 className="text-lg font-bold">Notifications &amp; Activity Log</h2>
+                    <p className={`text-xs ${textMuted}`}>
+                      Turn alerts on or off, and view everything you have done—top-ups, purchases, password changes, profile updates, and store alerts.
+                    </p>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={handleToggleNotifications}
+                    className={`px-4 py-2 rounded-xl text-xs font-extrabold cursor-pointer transition ${
+                      notificationsEnabled ? 'bg-emerald-500 text-slate-950' : buttonSecondary
+                    }`}
+                  >
+                    {notificationsEnabled ? 'Notifications: ON' : 'Notifications: OFF'}
+                  </button>
+                </div>
+
+                {allNotifications.length === 0 ? (
+                  <p className={`text-xs py-6 text-center ${textMuted}`}>No notifications recorded yet.</p>
+                ) : (
+                  <div className="space-y-2.5">
+                    {allNotifications.map((n) => (
+                      <div
+                        key={n.id}
+                        className={`rounded-xl border p-3.5 text-xs space-y-1 ${surfaceSubtle}`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className={`font-bold ${textAccentStrong}`}>{n.title}</span>
+                          <span className={`text-[11px] ${textMuted}`}>{n.time}</span>
+                        </div>
+                        <p className="break-words">{n.detail}</p>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {profileSection === 'history' && (
+              <div className={`rounded-2xl border p-4 sm:p-6 space-y-4 ${surfaceCard}`}>
+                <div>
+                  <h2 className="text-lg font-bold">My History</h2>
+                  <p className={`text-xs ${textMuted}`}>
+                    Your completed deposits, account purchases, and library items.
+                  </p>
+                </div>
+
+                {transactions.length === 0 ? (
+                  <p className={`text-xs py-6 text-center ${textMuted}`}>No transactions yet.</p>
+                ) : (
+                  <div className="space-y-2.5">
+                    {transactions.map((tx) => (
+                      <div
+                        key={tx.id}
+                        className={`rounded-xl border p-3.5 flex flex-wrap items-center justify-between gap-2 text-xs sm:text-sm ${surfaceSubtle}`}
+                      >
+                        <div>
+                          <div className="font-bold capitalize">
+                            {tx.type === 'topup' ? 'Wallet Top-Up (Fapshi)' : 'Account Purchase'}
+                          </div>
+                          <div className={`text-xs ${textMuted}`}>
+                            {new Date(tx.created_at).toLocaleString()}
+                          </div>
+                        </div>
+                        <div className="text-right">
+                          <div
+                            className={`font-extrabold ${tx.type === 'topup' ? textAccentStrong : ''}`}
+                          >
+                            {tx.type === 'topup' ? '+' : '-'}
+                            {Number(tx.amount_xaf).toLocaleString()} XAF
+                          </div>
+                          <div className="text-xs capitalize">{tx.status}</div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {profileSection === 'terms' && (
+              <div
+                className={`rounded-2xl border p-4 sm:p-6 space-y-3 text-xs sm:text-sm leading-relaxed ${surfaceCard}`}
+              >
+                <h2 className="text-lg font-bold">Terms &amp; Policies</h2>
+                <p className={textMuted}>
+                  Every account listed on Social Vault is sold once and marked sold immediately upon purchase.
+                </p>
+                <p className={textMuted}>
+                  Wallet deposits via Fapshi are credited upon payment confirmation. Please contact Help Center or 24/7 Support promptly if you encounter any login issue.
+                </p>
+              </div>
+            )}
+
+            {profileSection === 'help-center' && (
+              <form
+                onSubmit={handleSupportSubmit}
+                className={`rounded-2xl border p-4 sm:p-6 space-y-4 ${surfaceCard}`}
+              >
                 <div className="flex items-center gap-2">
-                  <KeyRound className={`w-4 h-4 ${textAccentStrong}`} />
-                  <h3 className="text-sm font-semibold">Change Password</h3>
+                  <Mail className={`w-5 h-5 ${textAccentStrong}`} />
+                  <div>
+                    <h2 className="text-lg font-bold">Help Center &amp; Customer Support</h2>
+                    <p className={`text-xs ${textMuted}`}>
+                      Send a message directly to the Social Vault admin email for help with orders, logins, or deposits.
+                    </p>
+                  </div>
                 </div>
+
+                <div>
+                  <label className="block text-xs font-semibold mb-1">Topic / Subject</label>
+                  <input
+                    type="text"
+                    value={supportSubject}
+                    onChange={(e) => setSupportSubject(e.target.value)}
+                    placeholder="e.g., Login help, Top-up question, or account issue"
+                    className={`w-full px-3.5 py-2.5 rounded-xl border text-sm focus:outline-none focus:border-[#065f46] dark:focus:border-emerald-500 ${surfaceInput}`}
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold mb-1">Your Message</label>
+                  <textarea
+                    rows={4}
+                    required
+                    value={supportMessage}
+                    onChange={(e) => setSupportMessage(e.target.value)}
+                    placeholder="Describe how our support team can help you..."
+                    className={`w-full px-3.5 py-2.5 rounded-xl border text-sm focus:outline-none focus:border-[#065f46] dark:focus:border-emerald-500 ${surfaceInput}`}
+                  />
+                </div>
+
+                {supportError && (
+                  <p className="text-xs font-semibold text-red-700 dark:text-red-400">
+                    {supportError}
+                  </p>
+                )}
+                {supportFeedback && (
+                  <p className={`text-xs font-semibold ${textAccentStrong}`}>{supportFeedback}</p>
+                )}
 
                 <button
-                  type="button"
-                  onClick={() => setForgotModalOpen(true)}
-                  className={`text-xs font-bold hover:underline cursor-pointer ${textAccentStrong}`}
+                  type="submit"
+                  disabled={sendingSupport}
+                  className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-60 text-slate-950 font-bold text-xs cursor-pointer"
                 >
-                  Forgot Password? (Send Email Code)
+                  {sendingSupport ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Send className="w-4 h-4" />
+                  )}
+                  <span>{sendingSupport ? 'Sending...' : 'Send Message to Admin'}</span>
                 </button>
-              </div>
+              </form>
+            )}
 
-              <div>
-                <label className="block text-xs font-semibold mb-1">Old Password</label>
-                <div className="relative">
-                  <input
-                    type={showOldPassword ? 'text' : 'password'}
-                    required
-                    value={oldPassword}
-                    onChange={(e) => setOldPassword(e.target.value)}
-                    placeholder="Enter your current password"
-                    className={`w-full pl-3.5 pr-11 py-2.5 rounded-xl border text-sm focus:outline-none focus:border-[#065f46] dark:focus:border-emerald-500 ${surfaceInput}`}
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowOldPassword((prev) => !prev)}
-                    aria-label={showOldPassword ? 'Hide old password' : 'Show old password'}
-                    className={`absolute right-3 top-1/2 -translate-y-1/2 cursor-pointer ${textMuted} hover:opacity-80`}
-                  >
-                    {showOldPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                  </button>
+            {profileSection === 'how-it-works' && (
+              <div className={`rounded-2xl border p-4 sm:p-6 space-y-4 ${surfaceCard}`}>
+                <div>
+                  <h2 className="text-lg font-bold">How Social Vault Works</h2>
+                  <p className={`text-xs sm:text-sm ${textMuted}`}>
+                    A quick walkthrough of your dashboard so you can deposit, buy, and manage your accounts with confidence.
+                  </p>
+                </div>
+
+                <div className="space-y-3 text-xs sm:text-sm">
+                  <div className={`rounded-xl border p-3.5 ${surfaceSubtle}`}>
+                    <div className={`font-bold mb-1 ${textAccentStrong}`}>1. Top Up Your Wallet</div>
+                    <p className={textMuted}>
+                      Click <strong>Top Up Wallet</strong>, pick or enter an amount in XAF, and complete payment via Fapshi. Use <strong>Verify Payment</strong> anytime to refresh your balance.
+                    </p>
+                  </div>
+
+                  <div className={`rounded-xl border p-3.5 ${surfaceSubtle}`}>
+                    <div className={`font-bold mb-1 ${textAccentStrong}`}>
+                      2. Choose Platform &amp; Account Age
+                    </div>
+                    <p className={textMuted}>
+                      In <strong>Buy Accounts</strong>, select a platform, pick an account age tier, check live stock, and click <strong>Pay &amp; Get Login</strong>. Each account is sold strictly once.
+                    </p>
+                  </div>
+
+                  <div className={`rounded-xl border p-3.5 ${surfaceSubtle}`}>
+                    <div className={`font-bold mb-1 ${textAccentStrong}`}>
+                      3. Access Credentials in My Library
+                    </div>
+                    <p className={textMuted}>
+                      Credentials appear right after checkout and stay saved in <strong>My Library</strong> so you can copy them whenever needed.
+                    </p>
+                  </div>
+
+                  <div className={`rounded-xl border p-3.5 ${surfaceSubtle}`}>
+                    <div className={`font-bold mb-1 ${textAccentStrong}`}>
+                      4. Track Updates &amp; Get Support
+                    </div>
+                    <p className={textMuted}>
+                      Check the top <strong>Notification Bell</strong> or <strong>Profile &gt; Notifications</strong> for deposits, purchases, new platforms/ages, restocks, and promotions. Reach support via <strong>Help Center</strong> or <strong>24/7 Support</strong>.
+                    </p>
+                  </div>
                 </div>
               </div>
-
-              <div>
-                <label className="block text-xs font-semibold mb-1">New Password</label>
-                <div className="relative">
-                  <input
-                    type={showNewPassword ? 'text' : 'password'}
-                    required
-                    minLength={6}
-                    value={newPassword}
-                    onChange={(e) => setNewPassword(e.target.value)}
-                    placeholder="Enter new password"
-                    className={`w-full pl-3.5 pr-11 py-2.5 rounded-xl border text-sm focus:outline-none focus:border-[#065f46] dark:focus:border-emerald-500 ${surfaceInput}`}
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowNewPassword((prev) => !prev)}
-                    aria-label={showNewPassword ? 'Hide new password' : 'Show new password'}
-                    className={`absolute right-3 top-1/2 -translate-y-1/2 cursor-pointer ${textMuted} hover:opacity-80`}
-                  >
-                    {showNewPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                  </button>
-                </div>
-              </div>
-
-              <div>
-                <label className="block text-xs font-semibold mb-1">Confirm New Password</label>
-                <div className="relative">
-                  <input
-                    type={showConfirmPassword ? 'text' : 'password'}
-                    required
-                    minLength={6}
-                    value={confirmPassword}
-                    onChange={(e) => setConfirmPassword(e.target.value)}
-                    placeholder="Re-enter new password"
-                    className={`w-full pl-3.5 pr-11 py-2.5 rounded-xl border text-sm focus:outline-none focus:border-[#065f46] dark:focus:border-emerald-500 ${surfaceInput}`}
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowConfirmPassword((prev) => !prev)}
-                    aria-label={showConfirmPassword ? 'Hide confirm password' : 'Show confirm password'}
-                    className={`absolute right-3 top-1/2 -translate-y-1/2 cursor-pointer ${textMuted} hover:opacity-80`}
-                  >
-                    {showConfirmPassword ? (
-                      <EyeOff className="w-4 h-4" />
-                    ) : (
-                      <Eye className="w-4 h-4" />
-                    )}
-                  </button>
-                </div>
-              </div>
-
-              {passwordError && (
-                <p className="text-xs font-semibold text-red-700 dark:text-red-400">{passwordError}</p>
-              )}
-              {passwordSuccess && (
-                <p className={`text-xs font-semibold ${textAccentStrong}`}>
-                  {passwordSuccess}
-                </p>
-              )}
-
-              <button
-                type="submit"
-                disabled={savingPassword}
-                className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-60 text-slate-950 font-semibold text-xs cursor-pointer"
-              >
-                {savingPassword && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                <span>{savingPassword ? 'Verifying & Updating...' : 'Confirm Password Change'}</span>
-              </button>
-            </form>
+            )}
           </div>
         )}
       </main>
@@ -1170,7 +1908,6 @@ function ClientDashboardContent() {
         defaultEmail={profile?.email || ''}
       />
 
-      {/* 24/7 SUPPORT CONFIRMATION POP-UP */}
       {supportModalOpen && (
         <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
           <div className="w-full max-w-md rounded-2xl bg-slate-900 border border-slate-800 p-5 sm:p-6 space-y-4 my-auto text-slate-100">
@@ -1196,7 +1933,7 @@ function ClientDashboardContent() {
             </p>
 
             <div className="rounded-xl bg-slate-950 border border-slate-800 p-3 text-xs text-slate-400">
-              Contact: <strong className="text-white">Pro Social Vault</strong> —
+              Contact: <strong className="text-white">Social Vault</strong>
             </div>
 
             <div className="flex flex-col-reverse sm:flex-row items-stretch sm:items-center justify-end gap-2.5 pt-1">
@@ -1220,7 +1957,6 @@ function ClientDashboardContent() {
         </div>
       )}
 
-      {/* TOP-UP MODAL (Fapshi) */}
       {topupModalOpen && (
         <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
           <div className="w-full max-w-md rounded-2xl bg-slate-900 border border-slate-800 p-5 sm:p-6 space-y-4 sm:space-y-5 my-auto text-slate-100">
@@ -1286,7 +2022,6 @@ function ClientDashboardContent() {
         </div>
       )}
 
-      {/* PURCHASE CREDENTIALS POP-UP */}
       {purchasePopup && (
         <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
           <div className="w-full max-w-md rounded-2xl bg-slate-900 border border-emerald-500/40 p-5 sm:p-6 space-y-4 my-auto text-slate-100">

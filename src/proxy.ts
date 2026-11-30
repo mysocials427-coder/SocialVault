@@ -1,6 +1,18 @@
 import { createServerClient } from '@supabase/ssr';
 import { NextResponse, type NextRequest } from 'next/server';
 
+function redirectWithCookies(request: NextRequest, targetPath: string, sourceResponse: NextResponse) {
+  const url = request.nextUrl.clone();
+  url.pathname = targetPath;
+  const redirectResponse = NextResponse.redirect(url);
+
+  sourceResponse.cookies.getAll().forEach((cookie) => {
+    redirectResponse.cookies.set(cookie);
+  });
+
+  return redirectResponse;
+}
+
 export async function proxy(request: NextRequest) {
   let supabaseResponse = NextResponse.next({ request });
 
@@ -34,9 +46,7 @@ export async function proxy(request: NextRequest) {
     pathname.startsWith('/dashboard') || pathname.startsWith('/admin');
 
   if (isProtected && !user) {
-    const url = request.nextUrl.clone();
-    url.pathname = '/login';
-    return NextResponse.redirect(url);
+    return redirectWithCookies(request, '/login', supabaseResponse);
   }
 
   if (
@@ -45,30 +55,35 @@ export async function proxy(request: NextRequest) {
       pathname.startsWith('/admin') ||
       pathname === '/login')
   ) {
-    const { data: profile } = await supabase
+    const { data: profile, error: profileError } = await supabase
       .from('profiles')
       .select('role, is_suspended')
       .eq('id', user.id)
       .single();
 
-    if (profile?.is_suspended && pathname !== '/suspended') {
-      const url = request.nextUrl.clone();
-      url.pathname = '/suspended';
-      return NextResponse.redirect(url);
+    if (profileError || !profile) {
+      if (pathname.startsWith('/admin')) {
+        return redirectWithCookies(request, '/dashboard', supabaseResponse);
+      }
+      return supabaseResponse;
     }
 
-    const role = profile?.role || 'client';
+    if (profile.is_suspended && pathname !== '/suspended') {
+      return redirectWithCookies(request, '/suspended', supabaseResponse);
+    }
+
+    const role = profile.role === 'admin' ? 'admin' : 'client';
 
     if (pathname.startsWith('/admin') && role !== 'admin') {
-      const url = request.nextUrl.clone();
-      url.pathname = '/dashboard';
-      return NextResponse.redirect(url);
+      return redirectWithCookies(request, '/dashboard', supabaseResponse);
     }
 
     if (pathname === '/login') {
-      const url = request.nextUrl.clone();
-      url.pathname = role === 'admin' ? '/admin' : '/dashboard';
-      return NextResponse.redirect(url);
+      return redirectWithCookies(
+        request,
+        role === 'admin' ? '/admin' : '/dashboard',
+        supabaseResponse
+      );
     }
   }
 
