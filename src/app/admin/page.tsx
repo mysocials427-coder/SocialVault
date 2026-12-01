@@ -3,6 +3,7 @@
 import { useEffect, useState, useCallback, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import { createClient } from '@/lib/supabase/client';
+import PlatformIcon, { PLATFORM_ICON_PRESETS } from '@/components/PlatformIcon';
 import {
   ShieldCheck,
   Layers,
@@ -27,12 +28,31 @@ interface Platform {
   id: string;
   name: string;
   description: string | null;
+  icon_key?: string | null;
+  icon_url?: string | null;
+  has_directories?: boolean | null;
+  direct_price_xaf?: number | null;
+  is_active: boolean;
+}
+
+interface PlatformDirectory {
+  id: string;
+  platform_id: string;
+  name: string;
+  description: string | null;
+  price_xaf?: number | null;
+  notes?: string | null;
+  link_url?: string | null;
+  link_label?: string | null;
+  image_url?: string | null;
+  sort_order: number;
   is_active: boolean;
 }
 
 interface AgeTier {
   id: string;
   platform_id: string;
+  directory_id?: string | null;
   label: string;
   price_xaf: number;
   description: string | null;
@@ -41,7 +61,8 @@ interface AgeTier {
 interface InventoryRow {
   id: string;
   platform_id: string;
-  age_tier_id: string;
+  directory_id?: string | null;
+  age_tier_id?: string | null;
   credentials: Record<string, string>;
   status: 'available' | 'sold';
   buyer_id: string | null;
@@ -91,6 +112,7 @@ export default function AdminDashboardPage() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const [platforms, setPlatforms] = useState<Platform[]>([]);
+  const [directories, setDirectories] = useState<PlatformDirectory[]>([]);
   const [ageTiers, setAgeTiers] = useState<AgeTier[]>([]);
   const [inventory, setInventory] = useState<InventoryRow[]>([]);
   const [users, setUsers] = useState<UserProfileRow[]>([]);
@@ -100,39 +122,55 @@ export default function AdminDashboardPage() {
   // New platform form
   const [platformName, setPlatformName] = useState('');
   const [platformDesc, setPlatformDesc] = useState('');
+  const [platformIconKey, setPlatformIconKey] = useState('');
+  const [platformIconUrl, setPlatformIconUrl] = useState('');
+  const [platformHasDirs, setPlatformHasDirs] = useState(true);
+  const [platformDirectPrice, setPlatformDirectPrice] = useState('');
   const [savingPlatform, setSavingPlatform] = useState(false);
   const [deletingPlatformId, setDeletingPlatformId] = useState<string | null>(null);
 
+  // New directory form (all extra info optional)
+  const [dirPlatformId, setDirPlatformId] = useState('');
+  const [dirName, setDirName] = useState('');
+  const [dirDesc, setDirDesc] = useState('');
+  const [dirPriceXaf, setDirPriceXaf] = useState('');
+  const [dirNotes, setDirNotes] = useState('');
+  const [dirLinkUrl, setDirLinkUrl] = useState('');
+  const [dirLinkLabel, setDirLinkLabel] = useState('');
+  const [dirImageUrl, setDirImageUrl] = useState('');
+  const [dirImageFile, setDirImageFile] = useState<File | null>(null);
+  const [savingDir, setSavingDir] = useState(false);
+  const [deletingDirId, setDeletingDirId] = useState<string | null>(null);
+
   // New age tier form
   const [tierPlatformId, setTierPlatformId] = useState('');
+  const [tierDirectoryId, setTierDirectoryId] = useState('');
   const [tierLabel, setTierLabel] = useState('');
   const [tierPrice, setTierPrice] = useState('');
   const [tierDesc, setTierDesc] = useState('');
   const [savingTier, setSavingTier] = useState(false);
   const [deletingTierId, setDeletingTierId] = useState<string | null>(null);
 
-  // Upload logins form (two separate fields: Phone number or username + Password)
+  // Upload logins form
   const [uploadPlatformId, setUploadPlatformId] = useState('');
+  const [uploadDirectoryId, setUploadDirectoryId] = useState('');
   const [uploadTierId, setUploadTierId] = useState('');
   const [loginIdentifier, setLoginIdentifier] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
+  const [loginNotes, setLoginNotes] = useState('');
   const [uploadingLogins, setUploadingLogins] = useState(false);
 
   // Suspension reason input per user
   const [suspendReasons, setSuspendReasons] = useState<Record<string, string>>({});
   const [togglingUserId, setTogglingUserId] = useState<string | null>(null);
 
-  // Admin Settings: Change Password
+  // Admin Settings
   const [adminNewPassword, setAdminNewPassword] = useState('');
   const [adminConfirmPassword, setAdminConfirmPassword] = useState('');
   const [updatingAdminPassword, setUpdatingAdminPassword] = useState(false);
-
-  // Admin Settings: General Email to all registered clients
   const [broadcastSubject, setBroadcastSubject] = useState('');
   const [broadcastBody, setBroadcastBody] = useState('');
   const [sendingBroadcastEmail, setSendingBroadcastEmail] = useState(false);
-
-  // Admin Settings: Promotion Notification to all client dashboards
   const [promoTitle, setPromoTitle] = useState('');
   const [promoMessage, setPromoMessage] = useState('');
   const [sendingPromoNotification, setSendingPromoNotification] = useState(false);
@@ -140,22 +178,21 @@ export default function AdminDashboardPage() {
   const fetchAdminTables = useCallback(async () => {
     const [
       { data: platData },
+      { data: dirData },
       { data: tierData },
       { data: invData },
       { data: usersData },
       { data: txData },
     ] = await Promise.all([
       supabase.from('platforms').select('*').order('name'),
+      supabase.from('platform_directories').select('*').order('sort_order', { ascending: true }),
       supabase.from('age_tiers').select('*').order('price_xaf', { ascending: true }),
       supabase
         .from('account_inventory')
         .select('*')
         .order('created_at', { ascending: false })
         .limit(300),
-      supabase
-        .from('profiles')
-        .select('*')
-        .order('created_at', { ascending: false }),
+      supabase.from('profiles').select('*').order('created_at', { ascending: false }),
       supabase
         .from('transactions')
         .select('*')
@@ -164,9 +201,11 @@ export default function AdminDashboardPage() {
     ]);
 
     const pList = (platData || []) as Platform[];
+    const dList = (dirData || []) as PlatformDirectory[];
     const tList = (tierData || []) as AgeTier[];
 
     setPlatforms(pList);
+    setDirectories(dList);
     setAgeTiers(tList);
     setInventory((invData || []) as InventoryRow[]);
     setUsers(
@@ -183,9 +222,11 @@ export default function AdminDashboardPage() {
     );
 
     if (pList.length > 0) {
+      setDirPlatformId((prev) => (pList.some((p) => p.id === prev) ? prev : pList[0].id));
       setTierPlatformId((prev) => (pList.some((p) => p.id === prev) ? prev : pList[0].id));
       setUploadPlatformId((prev) => (pList.some((p) => p.id === prev) ? prev : pList[0].id));
     } else {
+      setDirPlatformId('');
       setTierPlatformId('');
       setUploadPlatformId('');
     }
@@ -232,7 +273,6 @@ export default function AdminDashboardPage() {
     verifyAndLoad();
   }, [verifyAndLoad]);
 
-  // Debounced live sync once authorized
   useEffect(() => {
     if (!authorized) return;
 
@@ -245,9 +285,20 @@ export default function AdminDashboardPage() {
 
     const channel = supabase
       .channel('admin-live-finance-sync')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'platforms' }, scheduleSync)
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'platform_directories' },
+        scheduleSync
+      )
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'age_tiers' }, scheduleSync)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'transactions' }, scheduleSync)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'profiles' }, scheduleSync)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'account_inventory' }, scheduleSync)
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'account_inventory' },
+        scheduleSync
+      )
       .subscribe();
 
     return () => {
@@ -256,7 +307,39 @@ export default function AdminDashboardPage() {
     };
   }, [authorized, supabase, fetchAdminTables]);
 
-  const tiersForUploadPlatform = ageTiers.filter((t) => t.platform_id === uploadPlatformId);
+  const dirsForTierPlatform = directories.filter((d) => d.platform_id === tierPlatformId);
+
+  useEffect(() => {
+    if (dirsForTierPlatform.length > 0) {
+      if (!dirsForTierPlatform.some((d) => d.id === tierDirectoryId)) {
+        setTierDirectoryId(dirsForTierPlatform[0].id);
+      }
+    } else {
+      setTierDirectoryId('');
+    }
+  }, [tierPlatformId, directories, tierDirectoryId, dirsForTierPlatform]);
+
+  const selectedUploadPlatform = platforms.find((p) => p.id === uploadPlatformId) || null;
+  const uploadHasDirectories = selectedUploadPlatform?.has_directories !== false;
+  const dirsForUploadPlatform = directories.filter((d) => d.platform_id === uploadPlatformId);
+
+  useEffect(() => {
+    if (uploadHasDirectories && dirsForUploadPlatform.length > 0) {
+      if (!dirsForUploadPlatform.some((d) => d.id === uploadDirectoryId)) {
+        setUploadDirectoryId(dirsForUploadPlatform[0].id);
+      }
+    } else {
+      setUploadDirectoryId('');
+    }
+  }, [uploadPlatformId, uploadHasDirectories, dirsForUploadPlatform, uploadDirectoryId]);
+
+  const tiersForUploadPlatform = ageTiers.filter((t) => {
+    if (t.platform_id !== uploadPlatformId) return false;
+    if (uploadHasDirectories && uploadDirectoryId) {
+      return t.directory_id === uploadDirectoryId;
+    }
+    return !t.directory_id;
+  });
 
   useEffect(() => {
     if (tiersForUploadPlatform.length > 0) {
@@ -266,7 +349,7 @@ export default function AdminDashboardPage() {
     } else {
       setUploadTierId('');
     }
-  }, [uploadPlatformId, ageTiers, uploadTierId]);
+  }, [uploadPlatformId, uploadDirectoryId, ageTiers, uploadTierId, tiersForUploadPlatform]);
 
   const clearAlerts = () => {
     setStatusMsg(null);
@@ -285,15 +368,29 @@ export default function AdminDashboardPage() {
     e.preventDefault();
     clearAlerts();
     if (!platformName.trim()) return;
-    setSavingPlatform(true);
 
+    const directPriceNum = Number(platformDirectPrice);
+    if (
+      !platformHasDirs &&
+      platformDirectPrice.trim() &&
+      (!Number.isFinite(directPriceNum) || directPriceNum <= 0)
+    ) {
+      setErrorMsg('Enter a valid XAF direct price or leave it blank.');
+      return;
+    }
+
+    setSavingPlatform(true);
     const { error } = await supabase.from('platforms').insert({
       name: platformName.trim(),
       description: platformDesc.trim() || null,
+      icon_key: platformIconKey || null,
+      icon_url: platformIconUrl.trim() || null,
+      has_directories: platformHasDirs,
+      direct_price_xaf: !platformHasDirs && platformDirectPrice.trim() ? directPriceNum : null,
       is_active: true,
     });
-
     setSavingPlatform(false);
+
     if (error) {
       setErrorMsg(error.message);
       return;
@@ -301,6 +398,10 @@ export default function AdminDashboardPage() {
 
     setPlatformName('');
     setPlatformDesc('');
+    setPlatformIconKey('');
+    setPlatformIconUrl('');
+    setPlatformHasDirs(true);
+    setPlatformDirectPrice('');
     setStatusMsg('Platform added successfully.');
     await fetchAdminTables();
   };
@@ -316,14 +417,14 @@ export default function AdminDashboardPage() {
       setErrorMsg(error.message);
       return;
     }
-    setStatusMsg(`Updated ${platform.name} status.`);
+    setStatusMsg(`Updated ${platform.name} visibility.`);
     await fetchAdminTables();
   };
 
   const handleDeletePlatform = async (platform: Platform) => {
     clearAlerts();
     const confirmed = window.confirm(
-      `Delete platform "${platform.name}"?\n\nAll age tiers and active inventory under "${platform.name}" will be deleted automatically, while all historical purchase & payment records remain preserved.`
+      `Delete platform "${platform.name}"?\n\nAll directories, age tiers, and unsold inventory under "${platform.name}" will be deleted automatically, while historical purchase & payment records remain preserved.`
     );
     if (!confirmed) return;
 
@@ -336,9 +437,100 @@ export default function AdminDashboardPage() {
       return;
     }
 
-    setStatusMsg(
-      `Deleted "${platform.name}" and everything under it. Historical purchase records remain intact.`
-    );
+    setStatusMsg(`Deleted "${platform.name}". Historical purchase records remain intact.`);
+    await fetchAdminTables();
+  };
+
+  const handleAddDirectory = async (e: React.FormEvent) => {
+    e.preventDefault();
+    clearAlerts();
+    if (!dirPlatformId || !dirName.trim()) {
+      setErrorMsg('Please choose a platform and enter a directory name.');
+      return;
+    }
+
+    const parsedDirPrice = dirPriceXaf.trim() ? Number(dirPriceXaf) : null;
+    if (parsedDirPrice !== null && (!Number.isFinite(parsedDirPrice) || parsedDirPrice <= 0)) {
+      setErrorMsg('Enter a valid XAF price for this directory or leave it blank.');
+      return;
+    }
+
+    setSavingDir(true);
+    try {
+      let resolvedImageUrl: string | null = dirImageUrl.trim() || null;
+
+      if (dirImageFile) {
+        const ext = dirImageFile.name.split('.').pop()?.toLowerCase() || 'png';
+        const safeName = `${dirPlatformId}/${Date.now()}-${Math.random()
+          .toString(36)
+          .slice(2, 8)}.${ext}`;
+
+        const { error: uploadErr } = await supabase.storage
+          .from('directory-media')
+          .upload(safeName, dirImageFile, {
+            cacheControl: '3600',
+            upsert: false,
+          });
+
+        if (uploadErr) {
+          setErrorMsg(`Image upload failed: ${uploadErr.message}`);
+          return;
+        }
+
+        const { data: publicUrlData } = supabase.storage
+          .from('directory-media')
+          .getPublicUrl(safeName);
+
+        resolvedImageUrl = publicUrlData?.publicUrl || null;
+      }
+
+      const cleanedLink = dirLinkUrl.trim() || null;
+      const cleanedLinkLabel = cleanedLink ? dirLinkLabel.trim() || null : null;
+
+      const { error } = await supabase.from('platform_directories').insert({
+        platform_id: dirPlatformId,
+        name: dirName.trim(),
+        description: dirDesc.trim() || null,
+        price_xaf: parsedDirPrice,
+        notes: dirNotes.trim() || null,
+        link_url: cleanedLink,
+        link_label: cleanedLinkLabel,
+        image_url: resolvedImageUrl,
+        sort_order: directories.filter((d) => d.platform_id === dirPlatformId).length,
+        is_active: true,
+      });
+
+      if (error) {
+        setErrorMsg(error.message);
+        return;
+      }
+
+      setDirName('');
+      setDirDesc('');
+      setDirPriceXaf('');
+      setDirNotes('');
+      setDirLinkUrl('');
+      setDirLinkLabel('');
+      setDirImageUrl('');
+      setDirImageFile(null);
+      setStatusMsg('Directory added.');
+      await fetchAdminTables();
+    } finally {
+      setSavingDir(false);
+    }
+  };
+
+  const handleDeleteDirectory = async (dir: PlatformDirectory) => {
+    clearAlerts();
+    setDeletingDirId(dir.id);
+    const { error } = await supabase.from('platform_directories').delete().eq('id', dir.id);
+    setDeletingDirId(null);
+
+    if (error) {
+      setErrorMsg(error.message);
+      return;
+    }
+    setStatusMsg(`Deleted directory "${dir.name}".`);
     await fetchAdminTables();
   };
 
@@ -354,12 +546,13 @@ export default function AdminDashboardPage() {
     setSavingTier(true);
     const { error } = await supabase.from('age_tiers').insert({
       platform_id: tierPlatformId,
+      directory_id: tierDirectoryId || null,
       label: tierLabel.trim(),
       price_xaf: price,
       description: tierDesc.trim() || null,
     });
-
     setSavingTier(false);
+
     if (error) {
       setErrorMsg(error.message);
       return;
@@ -398,9 +591,15 @@ export default function AdminDashboardPage() {
 
     const cleanIdentifier = loginIdentifier.trim();
     const cleanPassword = loginPassword.trim();
+    const cleanNotes = loginNotes.trim();
 
-    if (!uploadPlatformId || !uploadTierId) {
-      setErrorMsg('Select both a platform and an age tier first.');
+    if (!uploadPlatformId) {
+      setErrorMsg('Select a platform first.');
+      return;
+    }
+
+    if (uploadHasDirectories && tiersForUploadPlatform.length > 0 && !uploadTierId) {
+      setErrorMsg('Select an account age tier first.');
       return;
     }
 
@@ -409,15 +608,21 @@ export default function AdminDashboardPage() {
       return;
     }
 
+    const credentialsPayload: Record<string, string> = {
+      username: cleanIdentifier,
+      password: cleanPassword,
+    };
+    if (cleanNotes) {
+      credentialsPayload.notes = cleanNotes;
+    }
+
     setUploadingLogins(true);
     const { error } = await supabase.from('account_inventory').insert({
       platform_id: uploadPlatformId,
-      age_tier_id: uploadTierId,
+      directory_id: uploadHasDirectories && uploadDirectoryId ? uploadDirectoryId : null,
+      age_tier_id: tiersForUploadPlatform.length > 0 ? uploadTierId || null : null,
       status: 'available',
-      credentials: {
-        username: cleanIdentifier,
-        password: cleanPassword,
-      },
+      credentials: credentialsPayload,
     });
     setUploadingLogins(false);
 
@@ -428,6 +633,7 @@ export default function AdminDashboardPage() {
 
     setLoginIdentifier('');
     setLoginPassword('');
+    setLoginNotes('');
     setStatusMsg('Uploaded 1 login account into available stock.');
     await fetchAdminTables();
   };
@@ -453,9 +659,7 @@ export default function AdminDashboardPage() {
     }
 
     setStatusMsg(
-      nextSuspendedState
-        ? `Suspended ${targetUser.email}.`
-        : `Reactivated ${targetUser.email}.`
+      nextSuspendedState ? `Suspended ${targetUser.email}.` : `Reactivated ${targetUser.email}.`
     );
     await fetchAdminTables();
   };
@@ -543,7 +747,8 @@ export default function AdminDashboardPage() {
         data.message || `General email sent to ${clientEmails.length} registered client(s).`
       );
     } catch (err) {
-      const detail = err instanceof Error ? err.message : 'Network error while sending broadcast email.';
+      const detail =
+        err instanceof Error ? err.message : 'Network error while sending broadcast email.';
       setErrorMsg(detail);
     } finally {
       setSendingBroadcastEmail(false);
@@ -593,6 +798,7 @@ export default function AdminDashboardPage() {
   }
 
   const platformMap = Object.fromEntries(platforms.map((p) => [p.id, p.name]));
+  const dirMap = Object.fromEntries(directories.map((d) => [d.id, d.name]));
   const tierMap = Object.fromEntries(ageTiers.map((t) => [t.id, t.label]));
   const userEmailMap = Object.fromEntries(users.map((u) => [u.id, u.email]));
 
@@ -625,7 +831,7 @@ export default function AdminDashboardPage() {
   });
 
   const adminTabs = [
-    { id: 'catalog', label: 'Platforms & Age Tiers', shortLabel: 'Catalog', icon: Layers },
+    { id: 'catalog', label: 'Platforms, Directories & Tiers', shortLabel: 'Catalog', icon: Layers },
     { id: 'upload', label: 'Upload Logins', shortLabel: 'Upload', icon: KeyRound },
     { id: 'inventory', label: 'Inventory', shortLabel: 'Stock', icon: PackageCheck },
     { id: 'finance', label: 'Finance & Purchase Reports', shortLabel: 'Finance', icon: Wallet },
@@ -740,195 +946,165 @@ export default function AdminDashboardPage() {
         </div>
 
         {activeTab === 'catalog' && (
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
-            <div className="rounded-2xl bg-slate-900 border border-slate-800 p-4 sm:p-6 space-y-4 min-w-0">
-              <h2 className="text-sm sm:text-base font-bold text-white">Add Social Media Platform</h2>
-              <form onSubmit={handleAddPlatform} className="space-y-3">
-                <div>
-                  <label className="block text-xs text-slate-400 mb-1">Platform Name</label>
-                  <input
-                    type="text"
-                    required
-                    placeholder="e.g., Instagram, TikTok, Facebook, X"
-                    value={platformName}
-                    onChange={(e) => setPlatformName(e.target.value)}
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-sm text-white"
+          <div className="space-y-6">
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
+              {/* Create Main Platform */}
+              <div className="rounded-2xl bg-slate-900 border border-slate-800 p-4 sm:p-6 space-y-4 min-w-0">
+                <div className="flex items-center justify-between gap-3">
+                  <h2 className="text-sm sm:text-base font-bold text-white">Add Main Platform</h2>
+                  <PlatformIcon
+                    name={platformName || 'App'}
+                    iconKey={platformIconKey}
+                    iconUrl={platformIconUrl}
+                    size="sm"
                   />
                 </div>
-                <div>
-                  <label className="block text-xs text-slate-400 mb-1">Short Description (Optional)</label>
-                  <input
-                    type="text"
-                    placeholder="e.g., Verified email access, clean history"
-                    value={platformDesc}
-                    onChange={(e) => setPlatformDesc(e.target.value)}
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-sm text-white"
-                  />
-                </div>
-                <button
-                  type="submit"
-                  disabled={savingPlatform}
-                  className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs cursor-pointer"
-                >
-                  <Plus className="w-4 h-4" />
-                  <span>{savingPlatform ? 'Saving...' : 'Add Platform'}</span>
-                </button>
-              </form>
 
-              <div className="pt-4 border-t border-slate-800 space-y-2">
-                <div className="text-xs font-semibold text-slate-400">
-                  Existing Platforms ({platforms.length})
-                </div>
-                {platforms.length === 0 ? (
-                  <p className="text-xs text-slate-500 py-2">No platforms added yet.</p>
-                ) : (
-                  platforms.map((p) => (
-                    <div
-                      key={p.id}
-                      className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-slate-950 border border-slate-800/90 px-3.5 py-2.5 rounded-xl text-xs"
-                    >
-                      <div className="min-w-0">
-                        <span className="font-bold text-white break-words">{p.name}</span>
-                        {p.description && (
-                          <span className="text-slate-400 block sm:inline sm:ml-2 break-words">
-                            {p.description}
-                          </span>
-                        )}
-                      </div>
-                      <div className="flex items-center justify-end gap-2 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => handleTogglePlatformActive(p)}
-                          className={`px-2.5 py-1 rounded-lg font-semibold cursor-pointer ${
-                            p.is_active
-                              ? 'bg-emerald-500/15 text-emerald-400'
-                              : 'bg-slate-800 text-slate-400'
-                          }`}
-                        >
-                          {p.is_active ? 'Active' : 'Hidden'}
-                        </button>
-                        <button
-                          type="button"
-                          disabled={deletingPlatformId === p.id}
-                          onClick={() => handleDeletePlatform(p)}
-                          title={`Delete ${p.name} and everything under it`}
-                          className="p-1.5 rounded-lg bg-red-500/10 hover:bg-red-500/20 text-red-400 border border-red-500/30 disabled:opacity-50 cursor-pointer"
-                        >
-                          {deletingPlatformId === p.id ? (
-                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          ) : (
-                            <Trash2 className="w-3.5 h-3.5" />
-                          )}
-                        </button>
-                      </div>
-                    </div>
-                  ))
-                )}
-              </div>
-            </div>
-
-            <div className="rounded-2xl bg-slate-900 border border-slate-800 p-4 sm:p-6 space-y-4 min-w-0">
-              <h2 className="text-sm sm:text-base font-bold text-white">Add Account Age &amp; Price (XAF)</h2>
-              <form onSubmit={handleAddAgeTier} className="space-y-3">
-                <div>
-                  <label className="block text-xs text-slate-400 mb-1">Platform</label>
-                  <select
-                    value={tierPlatformId}
-                    onChange={(e) => setTierPlatformId(e.target.value)}
-                    disabled={platforms.length === 0}
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-sm text-white disabled:opacity-50"
-                  >
-                    {platforms.length === 0 ? (
-                      <option value="">Add a platform first</option>
-                    ) : (
-                      platforms.map((p) => (
-                        <option key={p.id} value={p.id}>
-                          {p.name}
-                        </option>
-                      ))
-                    )}
-                  </select>
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <form onSubmit={handleAddPlatform} className="space-y-3">
                   <div>
-                    <label className="block text-xs text-slate-400 mb-1">Age Label</label>
+                    <label className="block text-xs text-slate-400 mb-1">Platform / App Name</label>
                     <input
                       type="text"
                       required
-                      placeholder="e.g., 6 Months Old, 3 years old"
-                      value={tierLabel}
-                      onChange={(e) => setTierLabel(e.target.value)}
+                      placeholder="e.g., Facebook, Instagram, TikTok, Express VPN"
+                      value={platformName}
+                      onChange={(e) => setPlatformName(e.target.value)}
                       className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-sm text-white"
                     />
                   </div>
-                  <div>
-                    <label className="block text-xs text-slate-400 mb-1">Price (XAF)</label>
-                    <input
-                      type="number"
-                      min={1}
-                      required
-                      placeholder="e.g., 1800"
-                      value={tierPrice}
-                      onChange={(e) => setTierPrice(e.target.value)}
-                      className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-sm text-white"
-                    />
-                  </div>
-                </div>
-                <div>
-                  <label className="block text-xs text-slate-400 mb-1">Notes (Optional)</label>
-                  <input
-                    type="text"
-                    placeholder="e.g., Clean account ready for immediate delivery"
-                    value={tierDesc}
-                    onChange={(e) => setTierDesc(e.target.value)}
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-sm text-white"
-                  />
-                </div>
-                <button
-                  type="submit"
-                  disabled={savingTier || platforms.length === 0}
-                  className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-bold text-xs cursor-pointer"
-                >
-                  <Plus className="w-4 h-4" />
-                  <span>{savingTier ? 'Saving...' : 'Add Age Tier'}</span>
-                </button>
-              </form>
 
-              <div className="pt-4 border-t border-slate-800 space-y-2">
-                <div className="text-xs font-semibold text-slate-400">
-                  Configured Age Tiers ({ageTiers.length})
-                </div>
-                {ageTiers.length === 0 ? (
-                  <p className="text-xs text-slate-500 py-2">No age tiers configured yet.</p>
-                ) : (
-                  ageTiers.map((t) => {
-                    const pName = platformMap[t.platform_id] || 'Platform';
-                    return (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs text-slate-400 mb-1">Brand Icon Preset</label>
+                      <select
+                        value={platformIconKey}
+                        onChange={(e) => setPlatformIconKey(e.target.value)}
+                        className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-sm text-white"
+                      >
+                        <option value="">Auto-match from name</option>
+                        {PLATFORM_ICON_PRESETS.map((preset) => (
+                          <option key={preset.key} value={preset.key}>
+                            {preset.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div>
+                      <label className="block text-xs text-slate-400 mb-1">
+                        Custom Icon URL (Optional)
+                      </label>
+                      <input
+                        type="text"
+                        placeholder="https://.../icon.png"
+                        value={platformIconUrl}
+                        onChange={(e) => setPlatformIconUrl(e.target.value)}
+                        className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-sm text-white"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs text-slate-400 mb-1">
+                      Short Description (Optional)
+                    </label>
+                    <input
+                      type="text"
+                      placeholder="e.g., Verified access, clean history"
+                      value={platformDesc}
+                      onChange={(e) => setPlatformDesc(e.target.value)}
+                      className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-sm text-white"
+                    />
+                  </div>
+
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
+                    <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={platformHasDirs}
+                        onChange={(e) => setPlatformHasDirs(e.target.checked)}
+                        className="rounded border-slate-700 bg-slate-950 text-emerald-500"
+                      />
+                      <span>Uses Directories &amp; Age Tiers</span>
+                    </label>
+
+                    {!platformHasDirs && (
+                      <input
+                        type="number"
+                        min={1}
+                        placeholder="Direct Price (XAF)"
+                        value={platformDirectPrice}
+                        onChange={(e) => setPlatformDirectPrice(e.target.value)}
+                        className="w-full sm:w-40 px-3 py-2 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white"
+                      />
+                    )}
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={savingPlatform}
+                    className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs cursor-pointer"
+                  >
+                    <Plus className="w-4 h-4" />
+                    <span>{savingPlatform ? 'Saving...' : 'Add Platform'}</span>
+                  </button>
+                </form>
+
+                <div className="pt-4 border-t border-slate-800 space-y-2">
+                  <div className="text-xs font-semibold text-slate-400">
+                    Main Platforms ({platforms.length}) — Toggle visibility anytime
+                  </div>
+                  {platforms.length === 0 ? (
+                    <p className="text-xs text-slate-500 py-2">No platforms added yet.</p>
+                  ) : (
+                    platforms.map((p) => (
                       <div
-                        key={t.id}
+                        key={p.id}
                         className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-slate-950 border border-slate-800/90 px-3.5 py-2.5 rounded-xl text-xs"
                       >
-                        <div className="min-w-0">
-                          <span className="font-semibold text-emerald-400 mr-2">{pName}</span>
-                          <span className="font-bold text-white break-words">{t.label}</span>
-                          {t.description && (
-                            <span className="text-slate-400 block sm:inline sm:ml-2 break-words">
-                              ({t.description})
-                            </span>
-                          )}
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <PlatformIcon
+                            name={p.name}
+                            iconKey={p.icon_key}
+                            iconUrl={p.icon_url}
+                            size="sm"
+                          />
+                          <div className="min-w-0">
+                            <span className="font-bold text-white break-words">{p.name}</span>
+                            {p.has_directories === false && (
+                              <span className="ml-2 text-[11px] text-amber-300">
+                                Direct
+                                {p.direct_price_xaf
+                                  ? ` • ${Number(p.direct_price_xaf).toLocaleString()} XAF`
+                                  : ''}
+                              </span>
+                            )}
+                            {p.description && (
+                              <span className="text-slate-400 block break-words">{p.description}</span>
+                            )}
+                          </div>
                         </div>
-                        <div className="flex items-center justify-between sm:justify-end gap-2.5 shrink-0">
-                          <span className="font-bold text-white whitespace-nowrap">
-                            {Number(t.price_xaf).toLocaleString()} XAF
-                          </span>
+
+                        <div className="flex items-center justify-end gap-2 shrink-0">
                           <button
                             type="button"
-                            disabled={deletingTierId === t.id}
-                            onClick={() => handleDeleteAgeTier(t, pName)}
-                            title={`Delete ${t.label}`}
+                            onClick={() => handleTogglePlatformActive(p)}
+                            className={`px-2.5 py-1 rounded-lg font-semibold cursor-pointer ${
+                              p.is_active
+                                ? 'bg-emerald-500/15 text-emerald-400'
+                                : 'bg-slate-800 text-slate-400'
+                            }`}
+                          >
+                            {p.is_active ? 'Visible' : 'Hidden'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={deletingPlatformId === p.id}
+                            onClick={() => handleDeletePlatform(p)}
+                            title={`Delete ${p.name} and everything under it`}
                             className="p-1.5 rounded-lg bg-red-500/10 hover:bg-red-500/20 text-red-400 border border-red-500/30 disabled:opacity-50 cursor-pointer"
                           >
-                            {deletingTierId === t.id ? (
+                            {deletingPlatformId === p.id ? (
                               <Loader2 className="w-3.5 h-3.5 animate-spin" />
                             ) : (
                               <Trash2 className="w-3.5 h-3.5" />
@@ -936,9 +1112,329 @@ export default function AdminDashboardPage() {
                           </button>
                         </div>
                       </div>
-                    );
-                  })
-                )}
+                    ))
+                  )}
+                </div>
+              </div>
+
+              {/* Manage Directories & Age Tiers */}
+              <div className="space-y-6 min-w-0">
+                <div className="rounded-2xl bg-slate-900 border border-slate-800 p-4 sm:p-6 space-y-4">
+                  <h2 className="text-sm sm:text-base font-bold text-white">Add Platform Directory</h2>
+                  <p className="text-xs text-slate-400">
+                    If a directory has no age tiers, set its Price (XAF) here so clients see that price directly at checkout without age-tier selection. Notes, clickable links, and images are all optional.
+                  </p>
+
+                  <form onSubmit={handleAddDirectory} className="space-y-3">
+                    <div>
+                      <label className="block text-xs text-slate-400 mb-1">Platform</label>
+                      <select
+                        value={dirPlatformId}
+                        onChange={(e) => setDirPlatformId(e.target.value)}
+                        disabled={platforms.length === 0}
+                        className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-sm text-white disabled:opacity-50"
+                      >
+                        {platforms.length === 0 ? (
+                          <option value="">Add a platform first</option>
+                        ) : (
+                          platforms.map((p) => (
+                            <option key={p.id} value={p.id}>
+                              {p.name}
+                            </option>
+                          ))
+                        )}
+                      </select>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                      <div>
+                        <label className="block text-xs text-slate-400 mb-1">Directory Name</label>
+                        <input
+                          type="text"
+                          required
+                          placeholder="e.g., Accounts, Pages, Groups"
+                          value={dirName}
+                          onChange={(e) => setDirName(e.target.value)}
+                          className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-sm text-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs text-slate-400 mb-1">
+                          Price (XAF, Optional)
+                        </label>
+                        <input
+                          type="number"
+                          min={1}
+                          placeholder="e.g., 2500"
+                          value={dirPriceXaf}
+                          onChange={(e) => setDirPriceXaf(e.target.value)}
+                          className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-sm text-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs text-slate-400 mb-1">
+                          Short Subtitle (Optional)
+                        </label>
+                        <input
+                          type="text"
+                          placeholder="e.g., Aged profiles"
+                          value={dirDesc}
+                          onChange={(e) => setDirDesc(e.target.value)}
+                          className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-sm text-white"
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="block text-xs text-slate-400 mb-1">
+                        Directory Notes for Clients (Optional)
+                      </label>
+                      <textarea
+                        rows={2}
+                        placeholder="e.g., Guidelines, delivery details, or usage notes shown under this directory"
+                        value={dirNotes}
+                        onChange={(e) => setDirNotes(e.target.value)}
+                        className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-sm text-white"
+                      />
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-xs text-slate-400 mb-1">
+                          Clickable Link (Optional — WhatsApp, FB Group/Page/Account, etc.)
+                        </label>
+                        <input
+                          type="text"
+                          placeholder="e.g., https://wa.me/237..., facebook.com/groups/..., or prime.com"
+                          value={dirLinkUrl}
+                          onChange={(e) => setDirLinkUrl(e.target.value)}
+                          className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-sm text-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs text-slate-400 mb-1">
+                          Link Button Text (Optional)
+                        </label>
+                        <input
+                          type="text"
+                          placeholder="e.g., Chat on WhatsApp / View Group"
+                          value={dirLinkLabel}
+                          onChange={(e) => setDirLinkLabel(e.target.value)}
+                          className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-sm text-white"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-xs text-slate-400 mb-1">
+                          Upload Image (Optional)
+                        </label>
+                        <input
+                          type="file"
+                          accept="image/*"
+                          onChange={(e) => setDirImageFile(e.target.files?.[0] || null)}
+                          className="w-full text-xs text-slate-300 file:mr-3 file:py-2 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-slate-800 file:text-emerald-400 hover:file:bg-slate-700"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs text-slate-400 mb-1">
+                          Or Image URL (Optional)
+                        </label>
+                        <input
+                          type="text"
+                          placeholder="https://.../preview.png"
+                          value={dirImageUrl}
+                          onChange={(e) => setDirImageUrl(e.target.value)}
+                          className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-sm text-white"
+                        />
+                      </div>
+                    </div>
+
+                    <button
+                      type="submit"
+                      disabled={savingDir || platforms.length === 0}
+                      className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-bold text-xs cursor-pointer"
+                    >
+                      <Plus className="w-4 h-4" />
+                      <span>{savingDir ? 'Saving...' : 'Add Directory'}</span>
+                    </button>
+                  </form>
+
+                  {directories.length > 0 && (
+                    <div className="pt-3 border-t border-slate-800 space-y-2">
+                      <div className="text-xs font-semibold text-slate-400">
+                        Directories ({directories.length})
+                      </div>
+                      {directories.map((d) => (
+                        <div
+                          key={d.id}
+                          className="flex items-center justify-between gap-2 bg-slate-950 border border-slate-800/90 px-3 py-2 rounded-xl text-xs"
+                        >
+                          <div className="min-w-0">
+                            <span className="font-semibold text-emerald-400 mr-2">
+                              {platformMap[d.platform_id] || 'Platform'}
+                            </span>
+                            <span className="font-bold text-white">{d.name}</span>
+                            {typeof d.price_xaf === 'number' && d.price_xaf > 0 && (
+                              <span className="ml-2 text-[11px] text-emerald-300 font-semibold">
+                                {Number(d.price_xaf).toLocaleString()} XAF
+                              </span>
+                            )}
+                            {(d.notes || d.link_url || d.image_url) && (
+                              <span className="ml-2 text-[11px] text-amber-300">
+                                [Has extra info]
+                              </span>
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            disabled={deletingDirId === d.id}
+                            onClick={() => handleDeleteDirectory(d)}
+                            className="p-1.5 rounded-lg bg-red-500/10 hover:bg-red-500/20 text-red-400 border border-red-500/30 cursor-pointer shrink-0"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="rounded-2xl bg-slate-900 border border-slate-800 p-4 sm:p-6 space-y-4">
+                  <h2 className="text-sm sm:text-base font-bold text-white">
+                    Add Account Age &amp; Price (XAF)
+                  </h2>
+                  <form onSubmit={handleAddAgeTier} className="space-y-3">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-xs text-slate-400 mb-1">Platform</label>
+                        <select
+                          value={tierPlatformId}
+                          onChange={(e) => setTierPlatformId(e.target.value)}
+                          disabled={platforms.length === 0}
+                          className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-sm text-white disabled:opacity-50"
+                        >
+                          {platforms.length === 0 ? (
+                            <option value="">Add a platform first</option>
+                          ) : (
+                            platforms.map((p) => (
+                              <option key={p.id} value={p.id}>
+                                {p.name}
+                              </option>
+                            ))
+                          )}
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="block text-xs text-slate-400 mb-1">
+                          Directory (Optional)
+                        </label>
+                        <select
+                          value={tierDirectoryId}
+                          onChange={(e) => setTierDirectoryId(e.target.value)}
+                          className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-sm text-white"
+                        >
+                          <option value="">All Directories / Platform-wide</option>
+                          {dirsForTierPlatform.map((d) => (
+                            <option key={d.id} value={d.id}>
+                              {d.name}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-xs text-slate-400 mb-1">Age Label</label>
+                        <input
+                          type="text"
+                          required
+                          placeholder="e.g., 6 Months Old, 3 years old"
+                          value={tierLabel}
+                          onChange={(e) => setTierLabel(e.target.value)}
+                          className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-sm text-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs text-slate-400 mb-1">Price (XAF)</label>
+                        <input
+                          type="number"
+                          min={1}
+                          required
+                          placeholder="e.g., 1800"
+                          value={tierPrice}
+                          onChange={(e) => setTierPrice(e.target.value)}
+                          className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-sm text-white"
+                        />
+                      </div>
+                    </div>
+                    <div>
+                      <label className="block text-xs text-slate-400 mb-1">Notes (Optional)</label>
+                      <input
+                        type="text"
+                        placeholder="e.g., Clean account ready for immediate delivery"
+                        value={tierDesc}
+                        onChange={(e) => setTierDesc(e.target.value)}
+                        className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-sm text-white"
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={savingTier || platforms.length === 0}
+                      className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-bold text-xs cursor-pointer"
+                    >
+                      <Plus className="w-4 h-4" />
+                      <span>{savingTier ? 'Saving...' : 'Add Age Tier'}</span>
+                    </button>
+                  </form>
+
+                  <div className="pt-4 border-t border-slate-800 space-y-2">
+                    <div className="text-xs font-semibold text-slate-400">
+                      Configured Age Tiers ({ageTiers.length})
+                    </div>
+                    {ageTiers.length === 0 ? (
+                      <p className="text-xs text-slate-500 py-2">No age tiers configured yet.</p>
+                    ) : (
+                      ageTiers.map((t) => {
+                        const pName = platformMap[t.platform_id] || 'Platform';
+                        const dName = t.directory_id ? dirMap[t.directory_id] : null;
+                        return (
+                          <div
+                            key={t.id}
+                            className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-slate-950 border border-slate-800/90 px-3.5 py-2.5 rounded-xl text-xs"
+                          >
+                            <div className="min-w-0">
+                              <span className="font-semibold text-emerald-400 mr-2">{pName}</span>
+                              {dName && <span className="text-slate-400 mr-2">[{dName}]</span>}
+                              <span className="font-bold text-white break-words">{t.label}</span>
+                            </div>
+                            <div className="flex items-center justify-between sm:justify-end gap-2.5 shrink-0">
+                              <span className="font-bold text-white whitespace-nowrap">
+                                {Number(t.price_xaf).toLocaleString()} XAF
+                              </span>
+                              <button
+                                type="button"
+                                disabled={deletingTierId === t.id}
+                                onClick={() => handleDeleteAgeTier(t, pName)}
+                                title={`Delete ${t.label}`}
+                                className="p-1.5 rounded-lg bg-red-500/10 hover:bg-red-500/20 text-red-400 border border-red-500/30 disabled:opacity-50 cursor-pointer"
+                              >
+                                {deletingTierId === t.id ? (
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                ) : (
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                )}
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
               </div>
             </div>
           </div>
@@ -948,13 +1444,17 @@ export default function AdminDashboardPage() {
           <div className="rounded-2xl bg-slate-900 border border-slate-800 p-4 sm:p-6 max-w-2xl space-y-4">
             <h2 className="text-sm sm:text-base font-bold text-white">Upload Account Login</h2>
             <p className="text-xs text-slate-400 leading-relaxed">
-              Select the platform and account age tier, enter the phone number or username in the first
-              field and the password in the second field, then upload. Each account is sold independently
-              and strictly once.
+              Select the platform and directory. Account Age Tier only appears when that directory has age tiers configured—otherwise it uploads directly for that directory.
             </p>
 
             <form onSubmit={handleUploadLogins} className="space-y-4">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div
+                className={`grid grid-cols-1 ${
+                  uploadHasDirectories && tiersForUploadPlatform.length > 0
+                    ? 'sm:grid-cols-3'
+                    : 'sm:grid-cols-2'
+                } gap-4`}
+              >
                 <div>
                   <label className="block text-xs text-slate-400 mb-1">Platform</label>
                   <select
@@ -971,23 +1471,43 @@ export default function AdminDashboardPage() {
                 </div>
 
                 <div>
-                  <label className="block text-xs text-slate-400 mb-1">Account Age Tier</label>
+                  <label className="block text-xs text-slate-400 mb-1">Directory</label>
                   <select
-                    value={uploadTierId}
-                    onChange={(e) => setUploadTierId(e.target.value)}
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-sm text-white"
+                    value={uploadDirectoryId}
+                    onChange={(e) => setUploadDirectoryId(e.target.value)}
+                    disabled={!uploadHasDirectories || dirsForUploadPlatform.length === 0}
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-sm text-white disabled:opacity-50"
                   >
-                    {tiersForUploadPlatform.length === 0 ? (
-                      <option value="">No age tiers for this platform</option>
+                    {!uploadHasDirectories ? (
+                      <option value="">Direct Platform (No Directory)</option>
+                    ) : dirsForUploadPlatform.length === 0 ? (
+                      <option value="">No directories</option>
                     ) : (
-                      tiersForUploadPlatform.map((t) => (
-                        <option key={t.id} value={t.id}>
-                          {t.label} ({Number(t.price_xaf).toLocaleString()} XAF)
+                      dirsForUploadPlatform.map((d) => (
+                        <option key={d.id} value={d.id}>
+                          {d.name}
                         </option>
                       ))
                     )}
                   </select>
                 </div>
+
+                {uploadHasDirectories && tiersForUploadPlatform.length > 0 && (
+                  <div>
+                    <label className="block text-xs text-slate-400 mb-1">Account Age Tier</label>
+                    <select
+                      value={uploadTierId}
+                      onChange={(e) => setUploadTierId(e.target.value)}
+                      className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-sm text-white"
+                    >
+                      {tiersForUploadPlatform.map((t) => (
+                        <option key={t.id} value={t.id}>
+                          {t.label} ({Number(t.price_xaf).toLocaleString()} XAF)
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
               </div>
 
               <div>
@@ -1005,9 +1525,7 @@ export default function AdminDashboardPage() {
               </div>
 
               <div>
-                <label className="block text-xs text-slate-400 mb-1">
-                  Password
-                </label>
+                <label className="block text-xs text-slate-400 mb-1">Password</label>
                 <input
                   type="text"
                   required
@@ -1018,9 +1536,22 @@ export default function AdminDashboardPage() {
                 />
               </div>
 
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">
+                  Extra Notes for This Login (Optional)
+                </label>
+                <textarea
+                  rows={2}
+                  placeholder="e.g., 2FA backup code: 849201, created in Cameroon, recovery email included"
+                  value={loginNotes}
+                  onChange={(e) => setLoginNotes(e.target.value)}
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-sm text-white"
+                />
+              </div>
+
               <button
                 type="submit"
-                disabled={uploadingLogins || !uploadTierId}
+                disabled={uploadingLogins || !uploadPlatformId}
                 className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-slate-950 font-bold text-xs sm:text-sm cursor-pointer"
               >
                 {uploadingLogins && <Loader2 className="w-4 h-4 animate-spin" />}
@@ -1033,7 +1564,9 @@ export default function AdminDashboardPage() {
         {activeTab === 'inventory' && (
           <div className="rounded-2xl bg-slate-900 border border-slate-800 overflow-hidden">
             <div className="p-4 sm:p-5 border-b border-slate-800">
-              <h2 className="text-sm sm:text-base font-bold text-white">Inventory Status (Available vs. Sold)</h2>
+              <h2 className="text-sm sm:text-base font-bold text-white">
+                Inventory Status (Available vs. Sold)
+              </h2>
             </div>
             <div className="divide-y divide-slate-800/80">
               {inventory.length === 0 ? (
@@ -1044,18 +1577,37 @@ export default function AdminDashboardPage() {
                     key={item.id}
                     className="px-4 sm:px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
                   >
-                    <div className="min-w-0 break-words">
-                      <span className="font-bold text-white">
-                        {platformMap[item.platform_id] || 'Platform'}
-                      </span>
-                      <span className="mx-2 text-slate-500">&bull;</span>
-                      <span className="text-emerald-400 font-semibold">
-                        {tierMap[item.age_tier_id] || 'Tier'}
-                      </span>
-                      <span className="mx-2 text-slate-500">&bull;</span>
-                      <span className="font-mono text-slate-300 break-all">
-                        {item.credentials?.username || '—'}
-                      </span>
+                    <div className="min-w-0 break-words space-y-1">
+                      <div>
+                        <span className="font-bold text-white">
+                          {platformMap[item.platform_id] || 'Platform'}
+                        </span>
+                        {item.directory_id && (
+                          <>
+                            <span className="mx-2 text-slate-500">&bull;</span>
+                            <span className="text-slate-300">
+                              {dirMap[item.directory_id] || 'Directory'}
+                            </span>
+                          </>
+                        )}
+                        {item.age_tier_id && (
+                          <>
+                            <span className="mx-2 text-slate-500">&bull;</span>
+                            <span className="text-emerald-400 font-semibold">
+                              {tierMap[item.age_tier_id] || 'Tier'}
+                            </span>
+                          </>
+                        )}
+                        <span className="mx-2 text-slate-500">&bull;</span>
+                        <span className="font-mono text-slate-300 break-all">
+                          {item.credentials?.username || '—'}
+                        </span>
+                      </div>
+                      {item.credentials?.notes && (
+                        <div className="text-[11px] text-amber-300/90 break-words">
+                          Note: {item.credentials.notes}
+                        </div>
+                      )}
                     </div>
                     <div className="flex items-center gap-3 shrink-0">
                       {item.status === 'sold' ? (
@@ -1198,7 +1750,9 @@ export default function AdminDashboardPage() {
         {activeTab === 'users' && (
           <div className="rounded-2xl bg-slate-900 border border-slate-800 overflow-hidden">
             <div className="p-4 sm:p-5 border-b border-slate-800">
-              <h2 className="text-sm sm:text-base font-bold text-white">User Accounts &mdash; Suspend or Activate</h2>
+              <h2 className="text-sm sm:text-base font-bold text-white">
+                User Accounts &mdash; Suspend or Activate
+              </h2>
               <p className="text-xs text-slate-400 mt-0.5 leading-relaxed">
                 Suspended users are blocked from signing in to dashboards or purchasing accounts until reactivated.
               </p>
@@ -1229,7 +1783,8 @@ export default function AdminDashboardPage() {
                       )}
                     </div>
                     <div className="text-slate-400 break-words">
-                      Wallet: <strong className="text-white">{u.wallet_balance.toLocaleString()} XAF</strong>
+                      Wallet:{' '}
+                      <strong className="text-white">{u.wallet_balance.toLocaleString()} XAF</strong>
                       {u.suspended_reason && (
                         <span className="block sm:inline sm:ml-3 text-red-300">
                           Reason: {u.suspended_reason}
