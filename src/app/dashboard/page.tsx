@@ -22,7 +22,6 @@ import {
   Sparkles,
   RefreshCw,
   Phone,
-  MessageCircle,
   Eye,
   EyeOff,
   Moon,
@@ -33,6 +32,8 @@ import {
   HelpCircle,
   Compass,
   FileText,
+  UserPlus,
+  Share2,
   ChevronRight,
   ChevronDown,
   Send,
@@ -102,9 +103,10 @@ interface PurchasedAccount {
 
 interface TransactionItem {
   id: string;
-  type: 'topup' | 'purchase';
-  amount_xaf: number;
-  status: 'pending' | 'successful' | 'failed';
+  type: 'topup' | 'purchase' | string;
+  amount_xaf?: number | null;
+  amount?: number | null;
+  status: 'pending' | 'successful' | 'completed' | 'failed' | string;
   created_at: string;
   metadata: Record<string, unknown> | null;
 }
@@ -132,9 +134,16 @@ type ProfileSection =
   | 'password-security'
   | 'notifications'
   | 'history'
+  | 'invite-friends'
   | 'terms'
   | 'help-center'
   | 'how-it-works';
+
+function getTxAmountXaf(tx: TransactionItem): number {
+  const raw = tx.amount_xaf !== undefined && tx.amount_xaf !== null ? tx.amount_xaf : tx.amount;
+  const parsed = Number(raw ?? 0);
+  return Number.isFinite(parsed) ? Math.abs(parsed) : 0;
+}
 
 function resolveDirectoryLink(rawLink?: string | null): string | null {
   if (!rawLink) return null;
@@ -173,6 +182,13 @@ function resolveDirectoryImage(rawImage?: string | null): string | null {
   }
 }
 
+function clearDashboardQueryParams() {
+  if (typeof window === 'undefined') return;
+  if (window.location.search) {
+    window.history.replaceState({}, '', window.location.pathname);
+  }
+}
+
 function ClientDashboardContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
@@ -198,7 +214,6 @@ function ClientDashboardContent() {
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [bannerSuccess, setBannerSuccess] = useState<string | null>(null);
 
-  // Instant credential pop-up after Fapshi payment completes
   const [deliveredPopup, setDeliveredPopup] = useState<{
     title: string;
     credentials: Record<string, string>;
@@ -215,6 +230,8 @@ function ClientDashboardContent() {
   const [supportModalOpen, setSupportModalOpen] = useState(false);
 
   const [copiedField, setCopiedField] = useState<string | null>(null);
+  const [inviteLink, setInviteLink] = useState<string>('');
+  const [shareStatus, setShareStatus] = useState<string | null>(null);
 
   const [theme, setTheme] = useState<'dark' | 'light'>('dark');
   const [fullNameInput, setFullNameInput] = useState('');
@@ -268,6 +285,12 @@ function ClientDashboardContent() {
       setLastSeenBellAt(savedSeen);
     }
   }, [applyTheme]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const refParam = profile?.id ? `?ref=${encodeURIComponent(profile.id)}` : '';
+    setInviteLink(`${window.location.origin}/login${refParam}`);
+  }, [profile?.id]);
 
   const handleThemeChange = (nextTheme: 'dark' | 'light') => {
     setTheme(nextTheme);
@@ -331,7 +354,7 @@ function ClientDashboardContent() {
           .select('*')
           .eq('user_id', user.id)
           .order('created_at', { ascending: false })
-          .limit(30),
+          .limit(100),
         supabase
           .from('admin_notifications')
           .select('*')
@@ -374,7 +397,7 @@ function ClientDashboardContent() {
   );
 
   useEffect(() => {
-    loadDashboardData(true);
+    void loadDashboardData(true);
 
     const channel = supabase
       .channel('client-dashboard-live-sync')
@@ -418,27 +441,6 @@ function ClientDashboardContent() {
     };
   }, [loadDashboardData, supabase]);
 
-  const verifyPurchaseReturn = useCallback(async () => {
-    setVerifyingTopup(true);
-    try {
-      const res = await fetch('/api/purchase/verify', { method: 'POST' });
-      const data = await res.json();
-      await loadDashboardData(false);
-
-      if (res.ok && data?.credentials) {
-        setDeliveredPopup({
-          title: data?.itemTitle || 'Purchased Account Credentials',
-          credentials: data.credentials as Record<string, string>,
-        });
-        setBannerSuccess('Payment confirmed! Your login details are shown below and saved in Library.');
-      }
-    } catch {
-      setBannerError('Could not verify purchase status right now.');
-    } finally {
-      setVerifyingTopup(false);
-    }
-  }, [loadDashboardData]);
-
   const verifyPendingTopups = useCallback(
     async (showFeedback = false) => {
       setVerifyingTopup(true);
@@ -461,15 +463,103 @@ function ClientDashboardContent() {
   );
 
   useEffect(() => {
-    const purchaseParam = searchParams.get('purchase');
+    const tabParam = searchParams.get('tab');
     const topupParam = searchParams.get('topup');
 
-    if (purchaseParam === 'checking' || purchaseParam === 'completed') {
-      void verifyPurchaseReturn();
+    if (tabParam === 'library') {
+      setActiveTab('library');
+      setActivePlatformId(null);
+      clearDashboardQueryParams();
     } else if (topupParam === 'checking') {
+      clearDashboardQueryParams();
       void verifyPendingTopups(true);
     }
-  }, [searchParams, verifyPurchaseReturn, verifyPendingTopups]);
+  }, [searchParams, verifyPendingTopups]);
+
+  const getPurchaseSummary = useCallback(
+    (tx: TransactionItem) => {
+      const meta = (tx.metadata || {}) as Record<string, unknown>;
+      const directLabel = typeof meta.item_label === 'string' ? meta.item_label.trim() : '';
+      const metaPlatform =
+        typeof meta.platform_name === 'string' ? meta.platform_name.trim() : '';
+      const metaDirectory =
+        typeof meta.directory_name === 'string' ? meta.directory_name.trim() : '';
+      const metaTier = typeof meta.tier_label === 'string' ? meta.tier_label.trim() : '';
+
+      const platId = typeof meta.platform_id === 'string' ? meta.platform_id : '';
+      const dirId = typeof meta.directory_id === 'string' ? meta.directory_id : '';
+      const tierId = typeof meta.tier_id === 'string' ? meta.tier_id : '';
+      const invId = typeof meta.inventory_id === 'string' ? meta.inventory_id : '';
+
+      const matchedLib =
+        library.find((item) => item.id === invId) ||
+        library.find((item) => {
+          if (!item.purchased_at || !tx.created_at) return false;
+          const diffMs = Math.abs(
+            new Date(item.purchased_at).getTime() - new Date(tx.created_at).getTime()
+          );
+          return diffMs < 15000;
+        });
+
+      const resolvedPlatform =
+        metaPlatform ||
+        platforms.find((p) => p.id === (platId || matchedLib?.platform_id))?.name ||
+        matchedLib?.platforms?.name ||
+        '';
+
+      const resolvedDirectory =
+        metaDirectory ||
+        directories.find((d) => d.id === (dirId || matchedLib?.directory_id))?.name ||
+        '';
+
+      const resolvedTier =
+        metaTier ||
+        ageTiers.find((t) => t.id === (tierId || matchedLib?.age_tier_id))?.label ||
+        matchedLib?.age_tiers?.label ||
+        '';
+
+      const itemName =
+        directLabel ||
+        [resolvedPlatform, resolvedDirectory, resolvedTier].filter(Boolean).join(' • ') ||
+        'Account';
+
+      const statusLabel =
+        tx.status === 'successful' || tx.status === 'completed'
+          ? 'Completed'
+          : tx.status === 'pending'
+            ? 'Pending'
+            : 'Failed';
+
+      return { itemName, statusLabel };
+    },
+    [library, platforms, directories, ageTiers]
+  );
+
+  const completedPurchases = useMemo(
+    () =>
+      transactions.filter(
+        (tx) =>
+          (tx.type || '').toLowerCase() === 'purchase' &&
+          ['successful', 'completed', 'paid'].includes((tx.status || '').toLowerCase())
+      ),
+    [transactions]
+  );
+
+  const totalSpentXaf = useMemo(() => {
+    const fromTransactions = completedPurchases.reduce((sum, tx) => sum + getTxAmountXaf(tx), 0);
+    if (fromTransactions > 0 || completedPurchases.length > 0) {
+      return fromTransactions;
+    }
+    return library.reduce((sum, item) => {
+      const tierPrice = ageTiers.find((t) => t.id === item.age_tier_id)?.price_xaf;
+      if (typeof tierPrice === 'number' && tierPrice > 0) return sum + tierPrice;
+      const dirPrice = directories.find((d) => d.id === item.directory_id)?.price_xaf;
+      if (typeof dirPrice === 'number' && dirPrice > 0) return sum + dirPrice;
+      const platPrice = platforms.find((p) => p.id === item.platform_id)?.direct_price_xaf;
+      if (typeof platPrice === 'number' && platPrice > 0) return sum + platPrice;
+      return sum;
+    }, 0);
+  }, [completedPurchases, library, ageTiers, directories, platforms]);
 
   const activePlatform = useMemo(
     () => platforms.find((p) => p.id === activePlatformId) || null,
@@ -525,6 +615,7 @@ function ClientDashboardContent() {
 
   const handleSelectPlatform = (platform: Platform) => {
     setBannerError(null);
+    setDeliveredPopup(null);
     const hasDirs = platform.has_directories !== false;
     const platformDirs = directories.filter((d) => d.platform_id === platform.id && d.is_active);
     const platformTiers = ageTiers.filter((t) => t.platform_id === platform.id);
@@ -534,6 +625,9 @@ function ClientDashboardContent() {
         platformId: platform.id,
         direct: '1',
       });
+      if (typeof platform.direct_price_xaf === 'number' && platform.direct_price_xaf > 0) {
+        query.set('priceXaf', String(platform.direct_price_xaf));
+      }
       router.push(`/checkout?${query.toString()}`);
       return;
     }
@@ -549,6 +643,7 @@ function ClientDashboardContent() {
 
   const handleProceedToCheckout = () => {
     if (!activePlatform) return;
+    setDeliveredPopup(null);
     const params = new URLSearchParams({
       platformId: activePlatform.id,
     });
@@ -564,8 +659,22 @@ function ClientDashboardContent() {
       selectedDirectoryObj.price_xaf > 0
     ) {
       params.set('priceXaf', String(selectedDirectoryObj.price_xaf));
+    } else if (
+      tiersForSelection.length === 0 &&
+      !selectedDirectoryObj &&
+      typeof activePlatform.direct_price_xaf === 'number' &&
+      activePlatform.direct_price_xaf > 0
+    ) {
+      params.set('priceXaf', String(activePlatform.direct_price_xaf));
     }
     router.push(`/checkout?${params.toString()}`);
+  };
+
+  const handleClosePopupToLibrary = () => {
+    setDeliveredPopup(null);
+    setActivePlatformId(null);
+    setActiveTab('library');
+    clearDashboardQueryParams();
   };
 
   const walletBalance = Number(profile?.wallet_balance ?? 0);
@@ -575,20 +684,22 @@ function ClientDashboardContent() {
 
     for (const tx of transactions) {
       const ts = new Date(tx.created_at).getTime() || Date.now();
+      const txAmt = getTxAmountXaf(tx);
       if (tx.type === 'topup') {
         items.push({
           id: `tx-${tx.id}`,
           title: tx.status === 'successful' ? 'Deposit / Top-Up Confirmed' : `Deposit ${tx.status}`,
-          detail: `${Number(tx.amount_xaf).toLocaleString()} XAF via Fapshi`,
+          detail: `${txAmt.toLocaleString()} XAF via Fapshi`,
           time: new Date(tx.created_at).toLocaleString(),
           timestamp: ts,
           kind: 'deposit',
         });
       } else {
+        const { itemName, statusLabel } = getPurchaseSummary(tx);
         items.push({
           id: `tx-${tx.id}`,
-          title: 'Account Purchase Completed',
-          detail: `${Number(tx.amount_xaf).toLocaleString()} XAF deducted — saved in My Library`,
+          title: `${itemName} — ${statusLabel}`,
+          detail: `${txAmt.toLocaleString()} XAF deducted • ${statusLabel} • Saved in My Library`,
           time: new Date(tx.created_at).toLocaleString(),
           timestamp: ts,
           kind: 'purchase',
@@ -639,9 +750,9 @@ function ClientDashboardContent() {
     }
 
     return items.sort((a, b) => b.timestamp - a.timestamp);
-  }, [transactions, platforms, broadcasts]);
+  }, [transactions, platforms, broadcasts, getPurchaseSummary]);
 
-  const recordAccountActivity = (title: string, detail: string) => {
+  const recordAccountActivity = useCallback((title: string, detail: string) => {
     try {
       const prev = JSON.parse(
         localStorage.getItem('socialvault_account_activity') || '[]'
@@ -659,7 +770,7 @@ function ClientDashboardContent() {
     } catch {
       // ignore storage error
     }
-  };
+  }, []);
 
   const unreadBellCount = notificationsEnabled
     ? allNotifications.filter((n) => n.timestamp > lastSeenBellAt).length
@@ -684,6 +795,57 @@ function ClientDashboardContent() {
     const whatsappUrl = `https://wa.me/${cleanPhone}?text=${message}`;
     setSupportModalOpen(false);
     window.open(whatsappUrl, '_blank', 'noopener,noreferrer');
+  };
+
+  const displayName = profile?.full_name || profile?.email?.split('@')[0] || 'Client';
+
+  const inviteMessage = useMemo(() => {
+    const targetUrl =
+      inviteLink ||
+      (typeof window !== 'undefined' ? `${window.location.origin}/login` : 'https://prosocialvault.com/login');
+    return `Hey! Join me on Social Vault — open this link in your browser, add it to your Home Screen / bookmark it for quick access, and sign in to get started: ${targetUrl}`;
+  }, [inviteLink]);
+
+  const handleNativeInviteShare = useCallback(async () => {
+    setShareStatus(null);
+    const targetUrl =
+      inviteLink ||
+      (typeof window !== 'undefined' ? `${window.location.origin}/login` : 'https://prosocialvault.com/login');
+
+    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+      try {
+        await navigator.share({
+          title: 'Invite to Social Vault',
+          text: inviteMessage,
+          url: targetUrl,
+        });
+        recordAccountActivity('Friend Invite Shared', 'Opened device share menu for Social Vault invite.');
+        setShareStatus('Choose an app from your device share menu to send the invite.');
+        return;
+      } catch (err) {
+        if (err instanceof Error && err.name === 'AbortError') {
+          setShareStatus('Share cancelled.');
+          return;
+        }
+      }
+    }
+
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(inviteMessage);
+      setCopiedField('invite-message');
+      setTimeout(() => setCopiedField(null), 1800);
+    }
+    setShareStatus(
+      'Native app share is not supported in this browser—your invite message has been copied so you can paste it wherever you like.'
+    );
+  }, [inviteLink, inviteMessage, recordAccountActivity]);
+
+  const handleOpenInviteFriends = () => {
+    setShareStatus(null);
+    setProfileSection('invite-friends');
+    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+      void handleNativeInviteShare();
+    }
   };
 
   const handleTopupSubmit = async (e: React.FormEvent) => {
@@ -968,31 +1130,36 @@ function ClientDashboardContent() {
   }
 
   const isDark = theme === 'dark';
-  const displayName = profile?.full_name || profile?.email?.split('@')[0] || 'Client';
 
-  const surfaceCanvas = isDark ? 'bg-slate-950 text-slate-100' : 'bg-[#d8d4cc] text-[#18181b]';
+  const surfaceCanvas = isDark ? 'bg-slate-950 text-slate-100' : 'bg-[#a9a190] text-[#18181b]';
   const surfaceHeader = isDark
     ? 'border-slate-800 bg-slate-900/90'
-    : 'border-[#c4beb2] bg-[#dedad1]/95';
+    : 'border-[#918978] bg-[#b1a998]/95';
   const surfaceCard = isDark
     ? 'bg-slate-900/75 border-slate-800'
-    : 'bg-[#e5e1d8] border-[#c7c1b5]';
+    : 'bg-[#b8b09f] border-[#948c7b]';
   const surfaceSubtle = isDark
     ? 'bg-slate-950/75 border-slate-800'
-    : 'bg-[#d2cdc2] border-[#beb7aa]';
+    : 'bg-[#a09886] border-[#867e6d]';
+  const surfaceSelected = isDark
+    ? 'bg-emerald-500/18 border-emerald-500'
+    : 'bg-[#064e3b]/34 border-[#064e3b] ring-1 ring-[#064e3b]/55';
   const surfaceInput = isDark
     ? 'bg-slate-900 border-slate-700 text-white placeholder-slate-500'
-    : 'bg-[#dedad1] border-[#b7b0a2] text-[#18181b] placeholder-[#52525b]';
+    : 'bg-[#ada593] border-[#857d6c] text-[#18181b] placeholder-[#3f3f46]';
   const textMuted = isDark ? 'text-slate-400' : 'text-[#27272a]';
-  const textAccent = isDark ? 'text-emerald-400' : 'text-[#065f46]';
-  const textAccentStrong = isDark ? 'text-emerald-300' : 'text-[#064e3b]';
+  const textAccent = isDark ? 'text-emerald-400' : 'text-[#064e3b]';
+  const textAccentStrong = isDark ? 'text-emerald-300' : 'text-[#011c15]';
+  const buttonPrimary = isDark
+    ? 'bg-emerald-500 hover:bg-emerald-400 text-slate-950 border-emerald-500'
+    : 'bg-[#065f46] hover:bg-[#064e3b] text-[#f3efe6] border-[#064e3b]';
   const textDangerInline = isDark ? 'text-red-400 font-semibold' : 'text-[#dc2626] font-bold';
   const noticeDangerBox = isDark
     ? 'bg-red-500/18 border-red-500/45 text-red-200'
     : 'bg-[#dc2626] border-[#b91c1c] text-white font-bold shadow-sm';
   const buttonSecondary = isDark
     ? 'bg-slate-900 hover:bg-slate-800 text-slate-200 border-slate-700'
-    : 'bg-[#cfc9bd] hover:bg-[#c3bdb0] text-[#18181b] border-[#b7b0a2]';
+    : 'bg-[#9f9785] hover:bg-[#918977] text-[#18181b] border-[#857d6c]';
   const instantButtonFeedback =
     'touch-manipulation select-none active:scale-[0.98] active:brightness-90';
 
@@ -1044,7 +1211,7 @@ function ClientDashboardContent() {
               {unreadBellCount > 0 && (
                 <span
                   className={`absolute -top-1 -right-1 min-w-4 h-4 px-1 rounded-full text-[10px] font-extrabold flex items-center justify-center ${
-                    isDark ? 'bg-emerald-500 text-slate-950' : 'bg-[#065f46] text-[#f4f2ed]'
+                    isDark ? 'bg-emerald-500 text-slate-950' : 'bg-[#064e3b] text-[#f3efe6]'
                   }`}
                 >
                   {unreadBellCount > 9 ? '9+' : unreadBellCount}
@@ -1071,7 +1238,7 @@ function ClientDashboardContent() {
             {bellOpen && (
               <div
                 className={`absolute right-0 top-12 w-72 sm:w-96 max-w-[calc(100vw-1.5rem)] max-h-[75vh] overflow-y-auto rounded-2xl border p-4 shadow-xl z-40 space-y-3 ${
-                  isDark ? 'bg-slate-900 border-slate-700' : 'bg-[#e5e1d8] border-[#b7b0a2]'
+                  isDark ? 'bg-slate-900 border-slate-700' : 'bg-[#b8b09f] border-[#857d6c]'
                 }`}
               >
                 <div className="flex items-center justify-between gap-2">
@@ -1116,7 +1283,7 @@ function ClientDashboardContent() {
           className={`w-full min-w-0 rounded-2xl border p-4 sm:p-8 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-5 ${
             isDark
               ? 'bg-gradient-to-r from-emerald-500/15 via-slate-900 to-slate-900 border-emerald-500/25'
-              : 'bg-gradient-to-r from-[#065f46]/15 via-[#e5e1d8] to-[#dcd7cd] border-[#c4beb2]'
+              : 'bg-gradient-to-r from-[#064e3b]/30 via-[#b8b09f] to-[#ada593] border-[#948c7b]'
           }`}
         >
           <div className="min-w-0 flex-1">
@@ -1139,7 +1306,7 @@ function ClientDashboardContent() {
             <button
               type="button"
               onClick={() => setTopupModalOpen(true)}
-              className={`inline-flex w-full items-center justify-center gap-2 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold px-3.5 sm:px-4 py-2.5 rounded-xl text-xs sm:text-sm transition cursor-pointer whitespace-nowrap ${instantButtonFeedback}`}
+              className={`inline-flex w-full items-center justify-center gap-2 border font-semibold px-3.5 sm:px-4 py-2.5 rounded-xl text-xs sm:text-sm transition cursor-pointer whitespace-nowrap ${buttonPrimary} ${instantButtonFeedback}`}
             >
               <Plus className="w-4 h-4 shrink-0" />
               <span>Top Up Wallet</span>
@@ -1181,7 +1348,13 @@ function ClientDashboardContent() {
         )}
 
         {bannerSuccess && (
-          <div className="w-full min-w-0 p-3.5 sm:p-4 rounded-xl bg-emerald-500/18 border border-[#065f46]/40 dark:border-emerald-500/35 text-[#064e3b] dark:text-emerald-300 text-xs sm:text-sm flex items-start sm:items-center justify-between gap-3 font-medium">
+          <div
+            className={`w-full min-w-0 p-3.5 sm:p-4 rounded-xl border text-xs sm:text-sm flex items-start sm:items-center justify-between gap-3 font-medium ${
+              isDark
+                ? 'bg-emerald-500/18 border-emerald-500/35 text-emerald-300'
+                : 'bg-[#064e3b]/32 border-[#064e3b] text-[#011c15]'
+            }`}
+          >
             <span className="flex items-start sm:items-center gap-2 break-words min-w-0">
               <CheckCircle2 className={`w-4 h-4 shrink-0 mt-0.5 sm:mt-0 ${textAccent}`} />
               <span>{bannerSuccess}</span>
@@ -1198,7 +1371,7 @@ function ClientDashboardContent() {
 
         <div
           className={`grid grid-cols-3 gap-2.5 sm:gap-3 pb-3 border-b w-full min-w-0 ${
-            isDark ? 'border-slate-800' : 'border-[#c4beb2]'
+            isDark ? 'border-slate-800' : 'border-[#918978]'
           }`}
         >
           {(
@@ -1219,9 +1392,7 @@ function ClientDashboardContent() {
                   if (id === 'profile') setProfileSection('menu');
                 }}
                 className={`relative flex min-w-0 flex-col items-center justify-center gap-1.5 py-3.5 px-2 sm:px-4 rounded-2xl text-xs sm:text-sm font-semibold transition cursor-pointer border text-center ${instantButtonFeedback} ${
-                  isSelected
-                    ? 'bg-emerald-500 text-slate-950 border-emerald-500 shadow-sm'
-                    : buttonSecondary
+                  isSelected ? `${buttonPrimary} shadow-sm` : buttonSecondary
                 }`}
               >
                 {badge !== null && (
@@ -1231,7 +1402,7 @@ function ClientDashboardContent() {
                         ? 'bg-slate-950 text-emerald-400'
                         : isDark
                           ? 'bg-emerald-500/20 text-emerald-300'
-                          : 'bg-[#065f46] text-[#f4f2ed]'
+                          : 'bg-[#064e3b] text-[#f3efe6]'
                     }`}
                   >
                     {badge}
@@ -1247,7 +1418,11 @@ function ClientDashboardContent() {
         {/* TAB 1: STORE */}
         {activeTab === 'store' && !activePlatform && (
           <div className={`w-full min-w-0 rounded-2xl border p-4 sm:p-6 space-y-5 ${surfaceCard}`}>
-            <div className="border-l-4 border-emerald-500 pl-3">
+            <div
+              className={`border-l-4 pl-3 ${
+                isDark ? 'border-emerald-500' : 'border-[#064e3b]'
+              }`}
+            >
               <h2 className="text-base sm:text-xl font-extrabold">
                 Choose platform you want to explore
               </h2>
@@ -1267,7 +1442,9 @@ function ClientDashboardContent() {
                     key={platform.id}
                     type="button"
                     onClick={() => handleSelectPlatform(platform)}
-                    className={`group flex flex-col items-center justify-center gap-2.5 p-4 rounded-2xl border text-center transition cursor-pointer ${surfaceSubtle} hover:border-emerald-500/60 ${instantButtonFeedback}`}
+                    className={`group flex flex-col items-center justify-center gap-2.5 p-4 rounded-2xl border text-center transition cursor-pointer ${surfaceSubtle} ${
+                      isDark ? 'hover:border-emerald-500/60' : 'hover:border-[#064e3b]'
+                    } ${instantButtonFeedback}`}
                   >
                     <PlatformIcon
                       name={platform.name}
@@ -1330,9 +1507,7 @@ function ClientDashboardContent() {
                         type="button"
                         onClick={() => setSelectedDirectoryId(dir.id)}
                         className={`p-4 rounded-xl border text-left transition cursor-pointer ${instantButtonFeedback} ${
-                          isSelected
-                            ? 'bg-emerald-500/18 border-[#065f46] dark:border-emerald-500'
-                            : surfaceSubtle
+                          isSelected ? surfaceSelected : surfaceSubtle
                         }`}
                       >
                         <div className="flex items-center justify-between gap-2">
@@ -1356,7 +1531,7 @@ function ClientDashboardContent() {
 
               {hasDirectoryExtraInfo && selectedDirectoryObj && (
                 <div className={`rounded-xl border p-4 space-y-3 mt-3 ${surfaceSubtle}`}>
-                  <div className="text-xs font-bold uppercase tracking-wider text-emerald-400">
+                  <div className={`text-xs font-bold uppercase tracking-wider ${textAccent}`}>
                     {selectedDirectoryObj.name} Details
                   </div>
 
@@ -1372,7 +1547,11 @@ function ClientDashboardContent() {
                         href={safeDirLink}
                         target="_blank"
                         rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-xs font-bold text-emerald-300 transition"
+                        className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border text-xs font-bold transition ${
+                          isDark
+                            ? 'bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-500/40 text-emerald-300'
+                            : 'bg-[#064e3b]/32 hover:bg-[#064e3b]/42 border-[#064e3b] text-[#011c15]'
+                        }`}
                       >
                         <span>{selectedDirectoryObj.link_label?.trim() || 'Open Link'}</span>
                         <ExternalLink className="w-3.5 h-3.5 shrink-0" />
@@ -1411,7 +1590,9 @@ function ClientDashboardContent() {
                       id="directory-age-dropdown"
                       value={selectedTierId}
                       onChange={(e) => setSelectedTierId(e.target.value)}
-                      className={`w-full appearance-none pl-4 pr-10 py-3 rounded-xl border text-sm font-semibold focus:outline-none focus:border-[#065f46] dark:focus:border-emerald-500 cursor-pointer ${surfaceInput} ${instantButtonFeedback}`}
+                      className={`w-full appearance-none pl-4 pr-10 py-3 rounded-xl border text-sm font-semibold focus:outline-none cursor-pointer ${surfaceInput} ${
+                        isDark ? 'focus:border-emerald-500' : 'focus:border-[#064e3b]'
+                      } ${instantButtonFeedback}`}
                     >
                       {tiersForSelection.map((tier) => (
                         <option key={tier.id} value={tier.id}>
@@ -1447,7 +1628,7 @@ function ClientDashboardContent() {
               <button
                 type="button"
                 onClick={handleProceedToCheckout}
-                className={`w-full sm:w-auto px-6 py-3 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs sm:text-sm transition cursor-pointer ${instantButtonFeedback}`}
+                className={`w-full sm:w-auto px-6 py-3 rounded-xl border font-bold text-xs sm:text-sm transition cursor-pointer ${buttonPrimary} ${instantButtonFeedback}`}
               >
                 Continue to Checkout
               </button>
@@ -1482,7 +1663,7 @@ function ClientDashboardContent() {
                   >
                     <div
                       className={`flex flex-wrap items-center justify-between gap-2 border-b pb-3 ${
-                        isDark ? 'border-slate-800' : 'border-[#c7c1b5]'
+                        isDark ? 'border-slate-800' : 'border-[#948c7b]'
                       }`}
                     >
                       <div className="flex flex-wrap items-center gap-2 min-w-0">
@@ -1491,7 +1672,11 @@ function ClientDashboardContent() {
                         </span>
                         {item.age_tiers?.label && (
                           <span
-                            className={`text-xs px-2.5 py-0.5 rounded-full bg-emerald-500/18 border border-[#065f46]/35 dark:border-emerald-500/30 font-semibold ${textAccentStrong}`}
+                            className={`text-xs px-2.5 py-0.5 rounded-full border font-semibold ${textAccentStrong} ${
+                              isDark
+                                ? 'bg-emerald-500/18 border-emerald-500/30'
+                                : 'bg-[#064e3b]/32 border-[#064e3b]'
+                            }`}
                           >
                             {item.age_tiers.label}
                           </span>
@@ -1568,7 +1753,7 @@ function ClientDashboardContent() {
                       type="button"
                       onClick={() => handleThemeChange('dark')}
                       className={`p-2 rounded-xl border cursor-pointer ${instantButtonFeedback} ${
-                        isDark ? 'bg-emerald-500 text-slate-950 border-emerald-500' : buttonSecondary
+                        isDark ? `${buttonPrimary}` : buttonSecondary
                       }`}
                       title="Dark Mode"
                     >
@@ -1578,7 +1763,7 @@ function ClientDashboardContent() {
                       type="button"
                       onClick={() => handleThemeChange('light')}
                       className={`p-2 rounded-xl border cursor-pointer ${instantButtonFeedback} ${
-                        !isDark ? 'bg-emerald-500 text-slate-950 border-emerald-500' : buttonSecondary
+                        !isDark ? `${buttonPrimary}` : buttonSecondary
                       }`}
                       title="Light Mode"
                     >
@@ -1593,7 +1778,7 @@ function ClientDashboardContent() {
                   </h3>
                   <div
                     className={`rounded-2xl border overflow-hidden divide-y ${surfaceCard} ${
-                      isDark ? 'divide-slate-800' : 'divide-[#c7c1b5]'
+                      isDark ? 'divide-slate-800' : 'divide-[#948c7b]'
                     }`}
                   >
                     {(
@@ -1601,14 +1786,21 @@ function ClientDashboardContent() {
                         { id: 'manage-profile', label: 'Manage Profile', icon: User },
                         { id: 'password-security', label: 'Password & Security', icon: KeyRound },
                         { id: 'notifications', label: 'Notifications', icon: Bell },
-                        { id: 'history', label: 'My History', icon: History },
+                        { id: 'history', label: 'Transaction History', icon: History },
+                        { id: 'invite-friends', label: 'Invite Friends', icon: UserPlus },
                         { id: 'terms', label: 'Terms & Policies', icon: FileText },
                       ] as const
                     ).map(({ id, label, icon: Icon }) => (
                       <button
                         key={id}
                         type="button"
-                        onClick={() => setProfileSection(id)}
+                        onClick={() => {
+                          if (id === 'invite-friends') {
+                            handleOpenInviteFriends();
+                          } else {
+                            setProfileSection(id);
+                          }
+                        }}
                         className={`w-full px-4 sm:px-5 py-4 flex items-center justify-between gap-3 text-left hover:opacity-85 cursor-pointer ${instantButtonFeedback}`}
                       >
                         <span className="flex items-center gap-3 font-semibold text-sm min-w-0">
@@ -1627,7 +1819,7 @@ function ClientDashboardContent() {
                   </h3>
                   <div
                     className={`rounded-2xl border overflow-hidden divide-y ${surfaceCard} ${
-                      isDark ? 'divide-slate-800' : 'divide-[#c7c1b5]'
+                      isDark ? 'divide-slate-800' : 'divide-[#948c7b]'
                     }`}
                   >
                     {(
@@ -1654,6 +1846,92 @@ function ClientDashboardContent() {
               </div>
             )}
 
+            {profileSection === 'invite-friends' && (
+              <div className={`rounded-2xl border p-4 sm:p-6 space-y-4 ${surfaceCard}`}>
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h2 className="text-lg font-bold">Invite Friends</h2>
+                    <p className={`text-xs ${textMuted}`}>
+                      Share your invite link and message through the apps available on your device.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleNativeInviteShare()}
+                    className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl border font-bold text-xs cursor-pointer shrink-0 ${buttonPrimary} ${instantButtonFeedback}`}
+                  >
+                    <Share2 className="w-4 h-4" />
+                    <span>Share via Device Apps</span>
+                  </button>
+                </div>
+
+                {shareStatus && (
+                  <p className={`text-xs font-semibold ${textAccentStrong}`}>{shareStatus}</p>
+                )}
+
+                <div className={`rounded-xl border p-3.5 space-y-2 ${surfaceSubtle}`}>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className={`text-[11px] font-bold uppercase ${textMuted}`}>
+                      Invite Link
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyValue('invite-link', inviteLink)}
+                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-xs font-semibold cursor-pointer ${buttonSecondary} ${instantButtonFeedback}`}
+                    >
+                      {copiedField === 'invite-link' ? (
+                        <>
+                          <Check className={`w-3.5 h-3.5 ${textAccentStrong}`} />
+                          <span>Copied</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="w-3.5 h-3.5" />
+                          <span>Copy Link</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                  <p className="font-mono text-xs break-all">{inviteLink}</p>
+                </div>
+
+                <div className={`rounded-xl border p-3.5 space-y-2 ${surfaceSubtle}`}>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className={`text-[11px] font-bold uppercase ${textMuted}`}>
+                      Generated Invite Message
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyValue('invite-message', inviteMessage)}
+                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-xs font-semibold cursor-pointer ${buttonSecondary} ${instantButtonFeedback}`}
+                    >
+                      {copiedField === 'invite-message' ? (
+                        <>
+                          <Check className={`w-3.5 h-3.5 ${textAccentStrong}`} />
+                          <span>Copied</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="w-3.5 h-3.5" />
+                          <span>Copy Message</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                  <p className="text-xs sm:text-sm leading-relaxed break-words">{inviteMessage}</p>
+                </div>
+
+                <div className={`rounded-xl border p-3.5 space-y-1.5 text-xs ${surfaceSubtle}`}>
+                  <div className={`font-bold ${textAccentStrong}`}>
+                    How Your Friend Saves It to Their Home Screen
+                  </div>
+                  <p className={textMuted}>
+                    Mobile browsers do not let a link silently place an icon on a phone without confirmation. After your friend opens the link in their browser, they can tap <strong>Share -&gt; Add to Home Screen</strong> (iPhone/Safari) or <strong>Menu -&gt; Add to Home screen / Bookmark</strong> (Android/Chrome) to save and launch it directly from their home screen.
+                  </p>
+                </div>
+              </div>
+            )}
+
             {profileSection === 'manage-profile' && (
               <form
                 onSubmit={handleProfileInfoSave}
@@ -1674,7 +1952,9 @@ function ClientDashboardContent() {
                     value={fullNameInput}
                     onChange={(e) => setFullNameInput(e.target.value)}
                     placeholder="Enter your name"
-                    className={`w-full px-3.5 py-2.5 rounded-xl border text-sm focus:outline-none focus:border-[#065f46] dark:focus:border-emerald-500 ${surfaceInput}`}
+                    className={`w-full px-3.5 py-2.5 rounded-xl border text-sm focus:outline-none ${surfaceInput} ${
+                      isDark ? 'focus:border-emerald-500' : 'focus:border-[#064e3b]'
+                    }`}
                   />
                 </div>
 
@@ -1686,7 +1966,9 @@ function ClientDashboardContent() {
                     value={emailInput}
                     onChange={(e) => setEmailInput(e.target.value)}
                     placeholder="you@example.com"
-                    className={`w-full px-3.5 py-2.5 rounded-xl border text-sm focus:outline-none focus:border-[#065f46] dark:focus:border-emerald-500 ${surfaceInput}`}
+                    className={`w-full px-3.5 py-2.5 rounded-xl border text-sm focus:outline-none ${surfaceInput} ${
+                      isDark ? 'focus:border-emerald-500' : 'focus:border-[#064e3b]'
+                    }`}
                   />
                 </div>
 
@@ -1698,7 +1980,7 @@ function ClientDashboardContent() {
                 <button
                   type="submit"
                   disabled={savingProfileInfo}
-                  className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-60 text-slate-950 font-bold text-xs cursor-pointer ${instantButtonFeedback}`}
+                  className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl border disabled:opacity-60 font-bold text-xs cursor-pointer ${buttonPrimary} ${instantButtonFeedback}`}
                 >
                   {savingProfileInfo && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                   <span>{savingProfileInfo ? 'Saving...' : 'Save Profile Changes'}</span>
@@ -1737,7 +2019,9 @@ function ClientDashboardContent() {
                       value={oldPassword}
                       onChange={(e) => setOldPassword(e.target.value)}
                       placeholder="Enter your current password"
-                      className={`w-full pl-3.5 pr-11 py-2.5 rounded-xl border text-sm focus:outline-none focus:border-[#065f46] dark:focus:border-emerald-500 ${surfaceInput}`}
+                      className={`w-full pl-3.5 pr-11 py-2.5 rounded-xl border text-sm focus:outline-none ${surfaceInput} ${
+                        isDark ? 'focus:border-emerald-500' : 'focus:border-[#064e3b]'
+                      }`}
                     />
                     <button
                       type="button"
@@ -1760,7 +2044,9 @@ function ClientDashboardContent() {
                       value={newPassword}
                       onChange={(e) => setNewPassword(e.target.value)}
                       placeholder="Enter new password"
-                      className={`w-full pl-3.5 pr-11 py-2.5 rounded-xl border text-sm focus:outline-none focus:border-[#065f46] dark:focus:border-emerald-500 ${surfaceInput}`}
+                      className={`w-full pl-3.5 pr-11 py-2.5 rounded-xl border text-sm focus:outline-none ${surfaceInput} ${
+                        isDark ? 'focus:border-emerald-500' : 'focus:border-[#064e3b]'
+                      }`}
                     />
                     <button
                       type="button"
@@ -1783,7 +2069,9 @@ function ClientDashboardContent() {
                       value={confirmPassword}
                       onChange={(e) => setConfirmPassword(e.target.value)}
                       placeholder="Re-enter new password"
-                      className={`w-full pl-3.5 pr-11 py-2.5 rounded-xl border text-sm focus:outline-none focus:border-[#065f46] dark:focus:border-emerald-500 ${surfaceInput}`}
+                      className={`w-full pl-3.5 pr-11 py-2.5 rounded-xl border text-sm focus:outline-none ${surfaceInput} ${
+                        isDark ? 'focus:border-emerald-500' : 'focus:border-[#064e3b]'
+                      }`}
                     />
                     <button
                       type="button"
@@ -1808,7 +2096,7 @@ function ClientDashboardContent() {
                 <button
                   type="submit"
                   disabled={savingPassword}
-                  className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-60 text-slate-950 font-bold text-xs cursor-pointer ${instantButtonFeedback}`}
+                  className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl border disabled:opacity-60 font-bold text-xs cursor-pointer ${buttonPrimary} ${instantButtonFeedback}`}
                 >
                   {savingPassword && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                   <span>{savingPassword ? 'Updating...' : 'Update Password'}</span>
@@ -1829,8 +2117,8 @@ function ClientDashboardContent() {
                   <button
                     type="button"
                     onClick={handleToggleNotifications}
-                    className={`px-4 py-2 rounded-xl text-xs font-extrabold cursor-pointer transition ${instantButtonFeedback} ${
-                      notificationsEnabled ? 'bg-emerald-500 text-slate-950' : buttonSecondary
+                    className={`px-4 py-2 rounded-xl border text-xs font-extrabold cursor-pointer transition ${instantButtonFeedback} ${
+                      notificationsEnabled ? buttonPrimary : buttonSecondary
                     }`}
                   >
                     {notificationsEnabled ? 'Notifications: ON' : 'Notifications: OFF'}
@@ -1860,41 +2148,67 @@ function ClientDashboardContent() {
 
             {profileSection === 'history' && (
               <div className={`rounded-2xl border p-4 sm:p-6 space-y-4 ${surfaceCard}`}>
-                <div>
-                  <h2 className="text-lg font-bold">My History</h2>
-                  <p className={`text-xs ${textMuted}`}>
-                    Your completed deposits and account purchases.
-                  </p>
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h2 className="text-lg font-bold">Transaction History</h2>
+                    <p className={`text-xs ${textMuted}`}>
+                      Your completed deposits and account purchases with exact item and status details.
+                    </p>
+                  </div>
+                  <div className={`rounded-xl border px-3.5 py-2 text-right ${surfaceSubtle}`}>
+                    <div className={`text-[11px] ${textMuted}`}>Total Spent</div>
+                    <div className={`text-sm font-extrabold ${textAccentStrong}`}>
+                      {totalSpentXaf.toLocaleString()} XAF
+                    </div>
+                  </div>
                 </div>
 
                 {transactions.length === 0 ? (
                   <p className={`text-xs py-6 text-center ${textMuted}`}>No transactions yet.</p>
                 ) : (
                   <div className="space-y-2.5">
-                    {transactions.map((tx) => (
-                      <div
-                        key={tx.id}
-                        className={`rounded-xl border p-3.5 flex flex-wrap items-center justify-between gap-2 text-xs sm:text-sm ${surfaceSubtle}`}
-                      >
-                        <div>
-                          <div className="font-bold capitalize">
-                            {tx.type === 'topup' ? 'Wallet Top-Up (Fapshi)' : 'Account Purchase'}
+                    {transactions.map((tx) => {
+                      const purchaseSummary =
+                        tx.type === 'purchase' ? getPurchaseSummary(tx) : null;
+                      const txStatusText =
+                        purchaseSummary?.statusLabel ||
+                        (tx.status === 'successful'
+                          ? 'Completed'
+                          : tx.status === 'pending'
+                            ? 'Pending'
+                            : 'Failed');
+                      const txAmount = getTxAmountXaf(tx);
+
+                      return (
+                        <div
+                          key={tx.id}
+                          className={`rounded-xl border p-3.5 flex flex-wrap items-center justify-between gap-2 text-xs sm:text-sm ${surfaceSubtle}`}
+                        >
+                          <div className="min-w-0">
+                            <div className="font-bold">
+                              {tx.type === 'topup'
+                                ? 'Wallet Top-Up (Fapshi)'
+                                : `Bought: ${purchaseSummary?.itemName || 'Account'}`}
+                            </div>
+                            <div className={`text-xs ${textMuted}`}>
+                              {new Date(tx.created_at).toLocaleString()}
+                              {tx.type === 'purchase' ? ' • Delivered to My Library' : ''}
+                            </div>
                           </div>
-                          <div className={`text-xs ${textMuted}`}>
-                            {new Date(tx.created_at).toLocaleString()}
+                          <div className="text-right shrink-0">
+                            <div
+                              className={`font-extrabold ${tx.type === 'topup' ? textAccentStrong : ''}`}
+                            >
+                              {tx.type === 'topup' ? '+' : '-'}
+                              {txAmount.toLocaleString()} XAF
+                            </div>
+                            <div className={`text-xs font-semibold ${textAccentStrong}`}>
+                              {txStatusText}
+                            </div>
                           </div>
                         </div>
-                        <div className="text-right">
-                          <div
-                            className={`font-extrabold ${tx.type === 'topup' ? textAccentStrong : ''}`}
-                          >
-                            {tx.type === 'topup' ? '+' : '-'}
-                            {Number(tx.amount_xaf).toLocaleString()} XAF
-                          </div>
-                          <div className="text-xs capitalize">{tx.status}</div>
-                        </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -1936,7 +2250,9 @@ function ClientDashboardContent() {
                     value={supportSubject}
                     onChange={(e) => setSupportSubject(e.target.value)}
                     placeholder="e.g., Login help, Top-up question, or account issue"
-                    className={`w-full px-3.5 py-2.5 rounded-xl border text-sm focus:outline-none focus:border-[#065f46] dark:focus:border-emerald-500 ${surfaceInput}`}
+                    className={`w-full px-3.5 py-2.5 rounded-xl border text-sm focus:outline-none ${surfaceInput} ${
+                      isDark ? 'focus:border-emerald-500' : 'focus:border-[#064e3b]'
+                    }`}
                   />
                 </div>
 
@@ -1948,7 +2264,9 @@ function ClientDashboardContent() {
                     value={supportMessage}
                     onChange={(e) => setSupportMessage(e.target.value)}
                     placeholder="Describe how our support team can help you..."
-                    className={`w-full px-3.5 py-2.5 rounded-xl border text-sm focus:outline-none focus:border-[#065f46] dark:focus:border-emerald-500 ${surfaceInput}`}
+                    className={`w-full px-3.5 py-2.5 rounded-xl border text-sm focus:outline-none ${surfaceInput} ${
+                      isDark ? 'focus:border-emerald-500' : 'focus:border-[#064e3b]'
+                    }`}
                   />
                 </div>
 
@@ -1960,7 +2278,7 @@ function ClientDashboardContent() {
                 <button
                   type="submit"
                   disabled={sendingSupport}
-                  className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-60 text-slate-950 font-bold text-xs cursor-pointer ${instantButtonFeedback}`}
+                  className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl border disabled:opacity-60 font-bold text-xs cursor-pointer ${buttonPrimary} ${instantButtonFeedback}`}
                 >
                   {sendingSupport ? (
                     <Loader2 className="w-4 h-4 animate-spin" />
@@ -2013,7 +2331,6 @@ function ClientDashboardContent() {
         )}
       </main>
 
-      {/* Immediate Credential Pop-Up After Purchase */}
       {deliveredPopup && (
         <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="w-full max-w-md rounded-2xl bg-slate-900 border border-slate-800 p-6 space-y-4 text-slate-100">
@@ -2024,10 +2341,7 @@ function ClientDashboardContent() {
               </div>
               <button
                 type="button"
-                onClick={() => {
-                  setDeliveredPopup(null);
-                  setActiveTab('library');
-                }}
+                onClick={handleClosePopupToLibrary}
                 aria-label="Close credentials pop-up"
                 className={`p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer ${instantButtonFeedback}`}
               >
@@ -2066,10 +2380,7 @@ function ClientDashboardContent() {
 
             <button
               type="button"
-              onClick={() => {
-                setDeliveredPopup(null);
-                setActiveTab('library');
-              }}
+              onClick={handleClosePopupToLibrary}
               className={`w-full py-2.5 px-4 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs sm:text-sm cursor-pointer ${instantButtonFeedback}`}
             >
               Close &amp; View in Library
@@ -2121,7 +2432,6 @@ function ClientDashboardContent() {
                 onClick={handleProceedToWhatsAppSupport}
                 className={`inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs sm:text-sm transition cursor-pointer ${instantButtonFeedback}`}
               >
-                <MessageCircle className="w-4 h-4 shrink-0" />
                 <span>Proceed to WhatsApp Chat</span>
               </button>
             </div>

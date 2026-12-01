@@ -85,7 +85,8 @@ interface TransactionRow {
   id: string;
   user_id: string;
   type: 'deposit' | 'topup' | 'purchase' | string;
-  amount: number;
+  amount_xaf?: number | null;
+  amount?: number | null;
   status: 'pending' | 'completed' | 'successful' | 'failed' | 'expired' | string;
   reference?: string | null;
   fapshi_trans_id?: string | null;
@@ -94,7 +95,14 @@ interface TransactionRow {
   tier_label?: string | null;
   buyer_email?: string | null;
   description?: string | null;
+  metadata?: Record<string, unknown> | null;
   created_at: string;
+}
+
+function resolveTxAmountXaf(tx: TransactionRow): number {
+  const raw = tx.amount_xaf !== undefined && tx.amount_xaf !== null ? tx.amount_xaf : tx.amount;
+  const num = Number(raw ?? 0);
+  return Number.isFinite(num) ? num : 0;
 }
 
 export default function AdminDashboardPage() {
@@ -217,7 +225,8 @@ export default function AdminDashboardPage() {
     setTransactions(
       ((txData || []) as TransactionRow[]).map((tx) => ({
         ...tx,
-        amount: Number(tx.amount || 0),
+        amount_xaf: resolveTxAmountXaf(tx),
+        amount: resolveTxAmountXaf(tx),
       }))
     );
 
@@ -802,6 +811,49 @@ export default function AdminDashboardPage() {
   const tierMap = Object.fromEntries(ageTiers.map((t) => [t.id, t.label]));
   const userEmailMap = Object.fromEntries(users.map((u) => [u.id, u.email]));
 
+  const resolvePurchaseLabel = (tx: TransactionRow) => {
+    const meta = (tx.metadata || {}) as Record<string, unknown>;
+    const directLabel = typeof meta.item_label === 'string' ? meta.item_label.trim() : '';
+    if (directLabel) return directLabel;
+
+    const invId =
+      tx.inventory_id || (typeof meta.inventory_id === 'string' ? meta.inventory_id : '');
+    const matchedInv =
+      inventory.find((i) => i.id === invId) ||
+      inventory.find((i) => {
+        if (i.status !== 'sold' || !i.purchased_at || !tx.created_at) return false;
+        return (
+          Math.abs(new Date(i.purchased_at).getTime() - new Date(tx.created_at).getTime()) < 15000
+        );
+      });
+
+    const platName =
+      (typeof meta.platform_name === 'string' && meta.platform_name.trim()) ||
+      tx.platform_name ||
+      (typeof meta.platform_id === 'string' && platformMap[meta.platform_id]) ||
+      (matchedInv && platformMap[matchedInv.platform_id]) ||
+      '';
+
+    const dirName =
+      (typeof meta.directory_name === 'string' && meta.directory_name.trim()) ||
+      (typeof meta.directory_id === 'string' && dirMap[meta.directory_id]) ||
+      (matchedInv?.directory_id && dirMap[matchedInv.directory_id]) ||
+      '';
+
+    const tierLabel =
+      (typeof meta.tier_label === 'string' && meta.tier_label.trim()) ||
+      tx.tier_label ||
+      (typeof meta.tier_id === 'string' && tierMap[meta.tier_id]) ||
+      (matchedInv?.age_tier_id && tierMap[matchedInv.age_tier_id]) ||
+      '';
+
+    return (
+      [platName, dirName, tierLabel].filter(Boolean).join(' • ') ||
+      tx.description ||
+      'Account Purchase'
+    );
+  };
+
   const availableCount = inventory.filter((i) => i.status === 'available').length;
   const soldCount = inventory.filter((i) => i.status === 'sold').length;
 
@@ -814,11 +866,11 @@ export default function AdminDashboardPage() {
 
   const totalDepositsXaf = transactions
     .filter((tx) => isDepositType(tx.type) && isSuccessStatus(tx.status))
-    .reduce((sum, tx) => sum + Math.abs(Number(tx.amount || 0)), 0);
+    .reduce((sum, tx) => sum + Math.abs(resolveTxAmountXaf(tx)), 0);
 
   const totalPurchasesXaf = transactions
     .filter((tx) => isPurchaseType(tx.type) && isSuccessStatus(tx.status))
-    .reduce((sum, tx) => sum + Math.abs(Number(tx.amount || 0)), 0);
+    .reduce((sum, tx) => sum + Math.abs(resolveTxAmountXaf(tx)), 0);
 
   const totalClientWalletLiabilityXaf = users
     .filter((u) => u.role === 'client')
@@ -1686,10 +1738,9 @@ export default function AdminDashboardPage() {
                   const isPurchase = isPurchaseType(tx.type);
                   const success = isSuccessStatus(tx.status);
                   const email = tx.buyer_email || userEmailMap[tx.user_id] || tx.user_id;
+                  const txAmount = Math.abs(resolveTxAmountXaf(tx));
                   const itemLabel = isPurchase
-                    ? [tx.platform_name, tx.tier_label].filter(Boolean).join(' • ') ||
-                      tx.description ||
-                      'Account Purchase'
+                    ? resolvePurchaseLabel(tx)
                     : tx.description ||
                       `Fapshi Wallet Top-Up${tx.fapshi_trans_id ? ` (${tx.fapshi_trans_id})` : ''}`;
 
@@ -1725,7 +1776,7 @@ export default function AdminDashboardPage() {
                             isPurchase ? 'text-sky-400' : 'text-emerald-400'
                           }`}
                         >
-                          {Math.abs(Number(tx.amount)).toLocaleString()} XAF
+                          {txAmount.toLocaleString()} XAF
                         </span>
                         <span
                           className={`px-2.5 py-0.5 rounded-full font-semibold capitalize whitespace-nowrap ${
