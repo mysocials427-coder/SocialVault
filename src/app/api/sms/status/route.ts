@@ -16,19 +16,6 @@ async function readProfileBalance(adminSupabase: AdminClient, userId: string): P
   return raw !== undefined && raw !== null && Number.isFinite(Number(raw)) ? Number(raw) : 0;
 }
 
-async function writeProfileBalance(
-  adminSupabase: AdminClient,
-  userId: string,
-  nextBalance: number
-): Promise<boolean> {
-  const { error } = await adminSupabase
-    .from('profiles')
-    .update({ wallet_balance: nextBalance })
-    .eq('id', userId);
-
-  return !error;
-}
-
 export async function POST(req: NextRequest) {
   try {
     const supabase = await createClient();
@@ -60,10 +47,12 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'Order not found' }, { status: 404 });
     }
 
-    // Once completed / code received, never allow refund or re-debit
+    // Once completed / code received or already closed/refunded, do not re-debit or re-refund
     if (
       order.status === 'completed' ||
       order.status === 'received' ||
+      order.status === 'refunded' ||
+      order.status === 'cancelled' ||
       Boolean(order.sms_code) ||
       Boolean(order.received_at)
     ) {
@@ -85,45 +74,7 @@ export async function POST(req: NextRequest) {
       const code = String(verification.code || '').trim();
 
       if (code || verification.status === 'code_received') {
-        const priceXaf = Number(order.price_xaf || 0);
         const currentBalance = await readProfileBalance(adminSupabase, user.id);
-        let nextBalance = currentBalance;
-
-        if (priceXaf > 0) {
-          if (currentBalance < priceXaf) {
-            return NextResponse.json(
-              {
-                error: `Insufficient balance (${currentBalance} XAF) to complete SMS charge (${priceXaf} XAF)`,
-              },
-              { status: 400 }
-            );
-          }
-
-          nextBalance = currentBalance - priceXaf;
-          const updated = await writeProfileBalance(adminSupabase, user.id, nextBalance);
-          if (!updated) {
-            return NextResponse.json(
-              { error: 'Failed to debit wallet balance on profile' },
-              { status: 500 }
-            );
-          }
-
-          await adminSupabase.from('transactions').insert({
-            user_id: user.id,
-            type: 'debit',
-            amount_xaf: priceXaf,
-            status: 'completed',
-            metadata: {
-              kind: 'sms_charge',
-              order_id: order.id,
-              provider_order_id: order.provider_order_id,
-              code,
-            },
-            platform_name: order.service_name || order.service_code,
-            tier_label: order.country_name || order.country_code,
-            buyer_email: user.email || null,
-          });
-        }
 
         const { data: completedOrder, error: updateErr } = await adminSupabase
           .from('sms_number_orders')
@@ -150,8 +101,8 @@ export async function POST(req: NextRequest) {
 
         return NextResponse.json({
           order: completedOrder || order,
-          wallet_balance: nextBalance,
-          newBalance: nextBalance,
+          wallet_balance: currentBalance,
+          newBalance: currentBalance,
         });
       }
 
@@ -198,8 +149,12 @@ export async function POST(req: NextRequest) {
       if (order.provider_order_id) {
         try {
           await cancelVoidMobVerification(String(order.provider_order_id), `cancel-${order.id}`);
-        } catch {
-          // Continue with refund even if already expired or cancelled on VoidMob
+        } catch (cancelErr) {
+          console.warn('[VoidMob Cancel Warning]', {
+            orderId: order.id,
+            providerOrderId: order.provider_order_id,
+            error: cancelErr instanceof Error ? cancelErr.message : String(cancelErr),
+          });
         }
       }
 

@@ -49,16 +49,18 @@ export interface VoidMobMessage {
 }
 
 const DEFAULT_COUNTRIES: VoidMobCountry[] = [
-  { code: 'US', name: 'United States' },
-  { code: 'GB', name: 'United Kingdom' },
-  { code: 'CA', name: 'Canada' },
+  { code: 'AU', name: 'Australia' },
   { code: 'DE', name: 'Germany' },
+  { code: 'HK', name: 'Hong Kong' },
+  { code: 'ID', name: 'Indonesia' },
+  { code: 'IT', name: 'Italy' },
+  { code: 'GB', name: 'United Kingdom' },
+  { code: 'US', name: 'United States' },
+  { code: 'CA', name: 'Canada' },
   { code: 'FR', name: 'France' },
   { code: 'NL', name: 'Netherlands' },
   { code: 'ES', name: 'Spain' },
-  { code: 'IT', name: 'Italy' },
   { code: 'BR', name: 'Brazil' },
-  { code: 'ID', name: 'Indonesia' },
   { code: 'PH', name: 'Philippines' },
   { code: 'VN', name: 'Vietnam' },
   { code: 'IN', name: 'India' },
@@ -88,11 +90,6 @@ function getConfig() {
     throw new Error('Missing VOIDMOB_API_KEY in environment');
   }
   return { apiKey, baseUrl, authMode };
-}
-
-function normalizeServiceId(serviceCode: string): string {
-  const clean = serviceCode.trim().toLowerCase().replace(/[^a-z0-9_]/g, '_');
-  return clean.startsWith('svc_') ? clean : `svc_${clean}`;
 }
 
 function extractApiError(parsed: unknown, fallback: string): string {
@@ -209,15 +206,58 @@ export async function listVoidMobServices(
   return res.data.services;
 }
 
+async function resolveVoidMobService(
+  countryCode: string,
+  serviceInput: string
+): Promise<{ serviceId: string; available: boolean | null }> {
+  const raw = serviceInput.trim();
+  const lower = raw.toLowerCase();
+
+  try {
+    const services = await listVoidMobServices(countryCode);
+    const exactId = services.find((s) => s.id.toLowerCase() === lower);
+    if (exactId) {
+      return { serviceId: exactId.id, available: exactId.available };
+    }
+
+    const stripped = lower.replace(/^svc_/, '');
+    const matchBySlugOrName = services.find(
+      (s) =>
+        s.id.toLowerCase() === `svc_${stripped}` ||
+        s.id.toLowerCase() === stripped ||
+        s.name.toLowerCase() === lower ||
+        s.name.toLowerCase() === stripped
+    );
+    if (matchBySlugOrName) {
+      return { serviceId: matchBySlugOrName.id, available: matchBySlugOrName.available };
+    }
+  } catch {
+    // Fall back to direct service ID normalization if /services lookup fails
+  }
+
+  const clean = lower.replace(/[^a-z0-9_]/g, '_');
+  return {
+    serviceId: clean.startsWith('svc_') ? clean : `svc_${clean}`,
+    available: null,
+  };
+}
+
 export async function createVoidMobVerification(params: {
   country: string;
   service: string;
   maxPriceCents?: number;
   idempotencyKey?: string;
 }): Promise<VoidMobVerification> {
+  const country = (params.country || 'us').trim().toLowerCase();
+  const resolved = await resolveVoidMobService(country, params.service);
+
+  if (resolved.available === false) {
+    throw new Error(`Service "${params.service}" is currently unavailable for country "${country.toUpperCase()}"`);
+  }
+
   const body: Record<string, unknown> = {
-    service_id: normalizeServiceId(params.service),
-    country: (params.country || 'us').trim().toLowerCase(),
+    service_id: resolved.serviceId,
+    country,
   };
 
   if (

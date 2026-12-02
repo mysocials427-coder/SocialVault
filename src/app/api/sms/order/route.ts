@@ -18,8 +18,6 @@ export async function POST(req: NextRequest) {
     const body = await req.json().catch(() => ({}));
     const countryCode = String(body.countryCode || '').trim().toUpperCase();
     const serviceCode = String(body.serviceCode || '').trim().toLowerCase();
-    const server =
-      typeof body.server === 'string' && body.server.trim() ? body.server.trim() : undefined;
 
     if (!countryCode || !serviceCode) {
       return NextResponse.json(
@@ -49,7 +47,6 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'Invalid XAF price configured' }, { status: 400 });
     }
 
-    // Check wallet_balance on public.profiles before renting
     const { data: profileRow, error: profileErr } = await adminSupabase
       .from('profiles')
       .select('wallet_balance')
@@ -72,7 +69,7 @@ export async function POST(req: NextRequest) {
     const serviceName = String(pricingRow.service_name || body.serviceName || serviceCode).trim();
     const orderId = crypto.randomUUID();
 
-    // Allocate number from VoidMob first — do NOT debit user wallet until SMS code arrives
+    // Allocate number from VoidMob first
     const verification = await createVoidMobVerification({
       country: countryCode,
       service: serviceCode,
@@ -88,6 +85,25 @@ export async function POST(req: NextRequest) {
         { status: 502 }
       );
     }
+
+    // Deduct price_xaf once number is allocated
+    const nextBalance = currentBalance - priceXaf;
+    const { data: debitedProfile, error: debitErr } = await adminSupabase
+      .from('profiles')
+      .update({ wallet_balance: nextBalance })
+      .eq('id', user.id)
+      .gte('wallet_balance', priceXaf)
+      .select('wallet_balance')
+      .single();
+
+    if (debitErr || !debitedProfile) {
+      return NextResponse.json(
+        { error: 'Unable to deduct wallet balance for SMS order' },
+        { status: 409 }
+      );
+    }
+
+    const itemLabel = `${countryName} • ${serviceName} (SMS)`;
 
     const { data: createdOrder, error: insertErr } = await adminSupabase
       .from('sms_number_orders')
@@ -106,8 +122,8 @@ export async function POST(req: NextRequest) {
           verification.expires_at || new Date(Date.now() + 20 * 60 * 1000).toISOString(),
         metadata: {
           kind: 'sms',
-          server: server || null,
-          item_label: `${countryName} • ${serviceName} (SMS)`,
+          charged_xaf: priceXaf,
+          item_label: itemLabel,
           voidmob_verification: verification,
         },
       })
@@ -115,16 +131,40 @@ export async function POST(req: NextRequest) {
       .single();
 
     if (insertErr || !createdOrder) {
+      await adminSupabase
+        .from('profiles')
+        .update({ wallet_balance: Number(debitedProfile.wallet_balance) + priceXaf })
+        .eq('id', user.id);
+
       return NextResponse.json(
         { error: insertErr?.message || 'Failed to save SMS order' },
         { status: 500 }
       );
     }
 
+    await adminSupabase.from('transactions').insert({
+      user_id: user.id,
+      type: 'purchase',
+      amount_xaf: priceXaf,
+      status: 'completed',
+      reference: providerOrderId,
+      platform_name: serviceName,
+      tier_label: countryName,
+      buyer_email: user.email || null,
+      description: itemLabel,
+      metadata: {
+        kind: 'sms_order',
+        order_id: orderId,
+        provider_order_id: providerOrderId,
+        item_label: itemLabel,
+      },
+    });
+
+    const updatedBalance = Number(debitedProfile.wallet_balance);
     return NextResponse.json({
       order: createdOrder,
-      wallet_balance: currentBalance,
-      newBalance: currentBalance,
+      wallet_balance: updatedBalance,
+      newBalance: updatedBalance,
     });
   } catch (err) {
     return NextResponse.json(

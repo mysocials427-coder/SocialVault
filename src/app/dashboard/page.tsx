@@ -837,7 +837,6 @@ function ClientDashboardContent() {
     }
   }, [tiersForSelection, selectedTierId]);
 
-  // All distinct countries in catalog (filter only when user types a non-empty filter different from the selected label)
   const smsCountries = useMemo(() => {
     const map = new Map<string, { code: string; name: string; count: number }>();
     for (const row of smsPricing) {
@@ -878,7 +877,6 @@ function ClientDashboardContent() {
     };
   }, [smsPricing, selectedSmsCountryCode]);
 
-  // All services for the chosen country (filter only when user types something other than the currently selected service name)
   const servicesForSelectedCountry = useMemo(() => {
     if (!selectedSmsCountryCode) return [];
     const forCountry = smsPricing
@@ -975,6 +973,9 @@ function ClientDashboardContent() {
   };
 
   const walletBalance = Number(profile?.wallet_balance ?? 0);
+  const estimatedBalanceAfterSms = selectedSmsItem
+    ? Math.max(0, walletBalance - selectedSmsItem.retail_price_xaf)
+    : walletBalance;
 
   const handleOrderSmsNumber = async () => {
     if (!selectedSmsItem) return;
@@ -1016,7 +1017,7 @@ function ClientDashboardContent() {
       }
 
       setBannerSuccess(
-        `Number allocated for ${selectedSmsItem.service_name} (${selectedSmsItem.country_name}). You are only charged once the SMS code arrives.`
+        `Number allocated for ${selectedSmsItem.service_name} (${selectedSmsItem.country_name}). ${selectedSmsItem.retail_price_xaf.toLocaleString()} XAF was deducted and will be refunded automatically if canceled, expired, or failed.`
       );
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : 'SMS order failed.');
@@ -1077,7 +1078,6 @@ function ClientDashboardContent() {
     [loadDashboardData]
   );
 
-  // Automatically process expired pending SMS orders without requiring page refresh
   useEffect(() => {
     for (const ord of smsOrders) {
       const isCompletedOrder =
@@ -2086,7 +2086,7 @@ function ClientDashboardContent() {
                     Virtual SMS Numbers (20-Min Window)
                   </h2>
                   <p className={`text-xs sm:text-sm mt-0.5 ${textMuted}`}>
-                    Select a country and service to rent a number. You are charged only when the SMS code arrives.
+                    Select a country and service to rent a number. Balance is deducted on order and refunded automatically if canceled, expired, or failed.
                   </p>
                 </div>
                 <div className={`text-xs font-bold px-3 py-1.5 rounded-xl border ${surfaceSubtle}`}>
@@ -2317,7 +2317,7 @@ function ClientDashboardContent() {
                           </span>
                         </div>
                         <div className="flex justify-between gap-2">
-                          <span className={textMuted}>Number price (charged on SMS receipt)</span>
+                          <span className={textMuted}>Number price</span>
                           <span className="font-bold">
                             {selectedSmsItem.retail_price_xaf.toLocaleString()} XAF
                           </span>
@@ -2335,7 +2335,7 @@ function ClientDashboardContent() {
                                 : `font-bold ${textAccentStrong}`
                             }
                           >
-                            {(walletBalance - selectedSmsItem.retail_price_xaf).toLocaleString()} XAF
+                            {estimatedBalanceAfterSms.toLocaleString()} XAF
                           </span>
                         </div>
                       </div>
@@ -2352,7 +2352,7 @@ function ClientDashboardContent() {
                             <span>
                               {orderingSms
                                 ? 'Getting Number...'
-                                : `Get Number (${selectedSmsItem.retail_price_xaf.toLocaleString()} XAF on SMS)`}
+                                : `Get Number (${selectedSmsItem.retail_price_xaf.toLocaleString()} XAF)`}
                             </span>
                           </button>
                         ) : (
