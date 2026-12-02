@@ -57,17 +57,22 @@ export async function POST(request: Request) {
       );
     }
 
-    // 2. Build safe redirect URL (use production URL if running locally against live Fapshi)
+    // 2. Build the return URL. Local development must return to the local app.
     const configuredAppUrl = (process.env.NEXT_PUBLIC_APP_URL || 'http://localhost:3000').replace(
       /\/+$/,
       ''
     );
     const isLocalhost =
       configuredAppUrl.includes('localhost') || configuredAppUrl.includes('127.0.0.1');
+    const useProductionFallback =
+      process.env.NODE_ENV === 'production' &&
+      baseUrl.includes('live.fapshi.com') &&
+      isLocalhost;
     const redirectBase =
-      baseUrl.includes('live.fapshi.com') && isLocalhost
-        ? 'https://prosocialvault.com'
-        : configuredAppUrl;
+      useProductionFallback ? 'https://prosocialvault.com' : configuredAppUrl;
+    const redirectUrl = new URL(`${redirectBase}/dashboard`);
+    redirectUrl.searchParams.set('topup', 'checking');
+    redirectUrl.searchParams.set('transactionId', tx.id);
 
     const fapshiResponse = await fetch(`${baseUrl}/initiate-pay`, {
       method: 'POST',
@@ -81,7 +86,7 @@ export async function POST(request: Request) {
         email: user.email,
         userId: user.id,
         externalId: tx.id,
-        redirectUrl: `${redirectBase}/dashboard?topup=checking`,
+        redirectUrl: redirectUrl.toString(),
         message: 'SocialVault Wallet Top-up',
       }),
     });
@@ -112,10 +117,23 @@ export async function POST(request: Request) {
     }
 
     // 3. Store Fapshi transId on the pending transaction
-    await adminSupabase
+    const { error: transactionUpdateError } = await adminSupabase
       .from('transactions')
       .update({ fapshi_trans_id: transId })
       .eq('id', tx.id);
+
+    if (transactionUpdateError) {
+      console.error('Fapshi transaction ID save error:', transactionUpdateError);
+      await adminSupabase
+        .from('transactions')
+        .update({ status: 'failed' })
+        .eq('id', tx.id)
+        .eq('status', 'pending');
+      return NextResponse.json(
+        { error: 'Could not save the Fapshi transaction reference.' },
+        { status: 500 }
+      );
+    }
 
     return NextResponse.json({
       paymentUrl: paymentLink,

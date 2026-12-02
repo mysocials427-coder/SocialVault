@@ -44,6 +44,17 @@ import {
 
 const SUPPORT_WHATSAPP_NUMBER = '237673275906';
 
+function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
+  const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const rawData = window.atob(base64);
+  const outputArray = new Uint8Array(new ArrayBuffer(rawData.length));
+  for (let i = 0; i < rawData.length; ++i) {
+    outputArray[i] = rawData.charCodeAt(i);
+  }
+  return outputArray;
+}
+
 interface Profile {
   id: string;
   email: string;
@@ -221,6 +232,10 @@ function ClientDashboardContent() {
 
   const [bellOpen, setBellOpen] = useState(false);
   const [notificationsEnabled, setNotificationsEnabled] = useState(true);
+  const [pushPermission, setPushPermission] = useState<string>('default');
+  const [pushSubscribed, setPushSubscribed] = useState(false);
+  const [enablingPush, setEnablingPush] = useState(false);
+  const [pushStatusMsg, setPushStatusMsg] = useState<string | null>(null);
   const [lastSeenBellAt, setLastSeenBellAt] = useState<number>(0);
 
   const [topupModalOpen, setTopupModalOpen] = useState(false);
@@ -284,6 +299,20 @@ function ClientDashboardContent() {
     if (Number.isFinite(savedSeen)) {
       setLastSeenBellAt(savedSeen);
     }
+
+    if ('Notification' in window) {
+      setPushPermission(Notification.permission);
+    }
+
+    if ('serviceWorker' in navigator && 'PushManager' in window) {
+      navigator.serviceWorker
+        .register('/sw.js')
+        .then((registration) => registration.pushManager.getSubscription())
+        .then((subscription) => setPushSubscribed(Boolean(subscription)))
+        .catch((err) => {
+          console.error('Push service worker initialization failed:', err);
+        });
+    }
   }, [applyTheme]);
 
   useEffect(() => {
@@ -308,6 +337,70 @@ function ClientDashboardContent() {
         .from('profiles')
         .update({ notifications_enabled: next })
         .eq('id', profile.id);
+    }
+  };
+
+  const handleEnableBackgroundPush = async () => {
+    setPushStatusMsg(null);
+    if (
+      !('serviceWorker' in navigator) ||
+      !('PushManager' in window) ||
+      !('Notification' in window)
+    ) {
+      setPushStatusMsg('Background push notifications are not supported in this browser.');
+      return;
+    }
+
+    const vapidPublicKey = process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY;
+    if (!vapidPublicKey) {
+      setPushStatusMsg('Push notifications are not configured yet (missing VAPID public key).');
+      return;
+    }
+
+    setEnablingPush(true);
+    try {
+      const permission = await Notification.requestPermission();
+      setPushPermission(permission);
+      if (permission !== 'granted') {
+        setPushStatusMsg('Notification permission was not granted.');
+        return;
+      }
+
+      const registration = await navigator.serviceWorker.register('/sw.js');
+      await navigator.serviceWorker.ready;
+      const existing = await registration.pushManager.getSubscription();
+      const subscription =
+        existing ||
+        (await registration.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: urlBase64ToUint8Array(vapidPublicKey),
+        }));
+      const subscriptionData = subscription.toJSON();
+      const response = await fetch('/api/push/subscribe', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          endpoint: subscriptionData.endpoint,
+          keys: subscriptionData.keys,
+        }),
+      });
+      const responseData = await response.json().catch(() => null);
+
+      if (!response.ok) {
+        throw new Error(responseData?.error || 'Could not register this device for push alerts.');
+      }
+
+      setPushSubscribed(true);
+      setPushStatusMsg(
+        'Background alerts enabled for this device (on iOS, install to Home Screen if not already).'
+      );
+    } catch (err) {
+      console.error('Failed to enable background push notifications:', err);
+      setPushStatusMsg(
+        err instanceof Error ? err.message : 'Failed to enable background push notifications.'
+      );
+    } finally {
+      setEnablingPush(false);
     }
   };
 
@@ -442,18 +535,75 @@ function ClientDashboardContent() {
   }, [loadDashboardData, supabase]);
 
   const verifyPendingTopups = useCallback(
-    async (showFeedback = false) => {
+    async (showFeedback = false, transactionId?: string) => {
       setVerifyingTopup(true);
       try {
-        const res = await fetch('/api/topup/verify', { method: 'POST' });
-        const data = await res.json();
-        await loadDashboardData(false);
-        if (showFeedback && data?.updated > 0) {
-          setBannerSuccess('Payment confirmed! Your wallet balance has been updated.');
+        const maxAttempts = transactionId ? 12 : 1;
+
+        for (let attempt = 0; attempt < maxAttempts; attempt++) {
+          const res = await fetch('/api/topup/verify', {
+            method: 'POST',
+            ...(transactionId
+              ? {
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ transactionId }),
+                }
+              : {}),
+          });
+          const data = await res.json().catch(() => null);
+          if (!res.ok) {
+            throw new Error(data?.error || `Payment verification failed (${res.status}).`);
+          }
+
+          const errors = Array.isArray(data?.errors) ? data.errors.map(String) : [];
+          const confirmed =
+            data?.updated > 0 || data?.confirmed > 0 || data?.alreadyConfirmed;
+
+          if (confirmed || errors.length > 0 || data?.failed > 0 || data?.referenceMissing) {
+            await loadDashboardData(false);
+            if (showFeedback) {
+              if (errors.length > 0) {
+                const confirmedMessage = confirmed
+                  ? 'Payment confirmed, but some updates failed. '
+                  : '';
+                setBannerError(`${confirmedMessage}${errors.join(' ')}`);
+              } else if (confirmed) {
+                setBannerSuccess('Payment confirmed! Your wallet balance has been updated.');
+              } else if (data?.failed > 0) {
+                setBannerError('Fapshi reported that this payment failed or expired.');
+              } else {
+                setBannerError(
+                  'This top-up is missing its Fapshi reference and cannot be verified. Please contact support.'
+                );
+              }
+            }
+            return;
+          }
+
+          if (data?.pending > 0 && attempt < maxAttempts - 1) {
+            await new Promise((resolve) => setTimeout(resolve, 2000));
+            continue;
+          }
+
+          await loadDashboardData(false);
+          if (showFeedback) {
+            if (data?.pending > 0) {
+              setBannerError(
+                'Fapshi is still confirming the payment. Your wallet will update when confirmation arrives.'
+              );
+            } else if (data?.checked > 0) {
+              setBannerError('Fapshi has not confirmed this payment yet. Please try again shortly.');
+            } else {
+              setBannerError('No pending top-up was found to verify. Check your transaction history.');
+            }
+          }
+          return;
         }
-      } catch {
+      } catch (err) {
         if (showFeedback) {
-          setBannerError('Could not verify payment status right now.');
+          setBannerError(
+            err instanceof Error ? err.message : 'Could not verify payment status right now.'
+          );
         }
       } finally {
         setVerifyingTopup(false);
@@ -465,6 +615,7 @@ function ClientDashboardContent() {
   useEffect(() => {
     const tabParam = searchParams.get('tab');
     const topupParam = searchParams.get('topup');
+    const transactionId = searchParams.get('transactionId') || undefined;
 
     if (tabParam === 'library') {
       setActiveTab('library');
@@ -472,7 +623,7 @@ function ClientDashboardContent() {
       clearDashboardQueryParams();
     } else if (topupParam === 'checking') {
       clearDashboardQueryParams();
-      void verifyPendingTopups(true);
+      void verifyPendingTopups(true, transactionId);
     }
   }, [searchParams, verifyPendingTopups]);
 
@@ -2114,16 +2265,41 @@ function ClientDashboardContent() {
                     </p>
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={handleToggleNotifications}
-                    className={`px-4 py-2 rounded-xl border text-xs font-extrabold cursor-pointer transition ${instantButtonFeedback} ${
-                      notificationsEnabled ? buttonPrimary : buttonSecondary
-                    }`}
-                  >
-                    {notificationsEnabled ? 'Notifications: ON' : 'Notifications: OFF'}
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handleEnableBackgroundPush()}
+                      disabled={enablingPush}
+                      className={`px-4 py-2 rounded-xl border text-xs font-extrabold cursor-pointer transition inline-flex items-center gap-1.5 ${instantButtonFeedback} ${
+                        pushSubscribed ? buttonSecondary : buttonPrimary
+                      }`}
+                    >
+                      {enablingPush && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                      <span>
+                        {pushSubscribed ? 'Background Alerts: Active' : 'Enable Background Alerts'}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handleToggleNotifications}
+                      className={`px-4 py-2 rounded-xl border text-xs font-extrabold cursor-pointer transition ${instantButtonFeedback} ${
+                        notificationsEnabled ? buttonPrimary : buttonSecondary
+                      }`}
+                    >
+                      {notificationsEnabled ? 'Notifications: ON' : 'Notifications: OFF'}
+                    </button>
+                  </div>
                 </div>
+
+                <p className={`text-[11px] ${textMuted}`}>
+                  Browser permission: <strong>{pushPermission}</strong>. On iPhone/iPad, add Social Vault
+                  to your Home Screen first so background push notifications can appear.
+                </p>
+
+                {pushStatusMsg && (
+                  <p className={`text-xs font-semibold ${textAccentStrong}`}>{pushStatusMsg}</p>
+                )}
 
                 {allNotifications.length === 0 ? (
                   <p className={`text-xs py-6 text-center ${textMuted}`}>No notifications recorded yet.</p>
