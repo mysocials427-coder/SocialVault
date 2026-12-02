@@ -4,6 +4,7 @@ import { useEffect, useState, useCallback, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import { createClient } from '@/lib/supabase/client';
 import PlatformIcon, { PLATFORM_ICON_PRESETS } from '@/components/PlatformIcon';
+import SmsServiceSelector from '@/components/SmsServiceSelector';
 import {
   ShieldCheck,
   Layers,
@@ -22,6 +23,7 @@ import {
   Send,
   Megaphone,
   Lock,
+  PhoneCall,
 } from 'lucide-react';
 
 interface Platform {
@@ -58,6 +60,17 @@ interface AgeTier {
   description: string | null;
 }
 
+interface SmsServicePricingRow {
+  id: string;
+  country_code: string;
+  country_name: string;
+  service_code: string;
+  service_name: string;
+  retail_price_xaf: number;
+  is_active: boolean;
+  updated_at?: string;
+}
+
 interface InventoryRow {
   id: string;
   platform_id: string;
@@ -84,7 +97,7 @@ interface UserProfileRow {
 interface TransactionRow {
   id: string;
   user_id: string;
-  type: 'deposit' | 'topup' | 'purchase' | string;
+  type: 'deposit' | 'topup' | 'purchase' | 'refund' | string;
   amount_xaf?: number | null;
   amount?: number | null;
   status: 'pending' | 'completed' | 'successful' | 'failed' | 'expired' | string;
@@ -122,10 +135,23 @@ export default function AdminDashboardPage() {
   const [platforms, setPlatforms] = useState<Platform[]>([]);
   const [directories, setDirectories] = useState<PlatformDirectory[]>([]);
   const [ageTiers, setAgeTiers] = useState<AgeTier[]>([]);
+  const [smsPricing, setSmsPricing] = useState<SmsServicePricingRow[]>([]);
   const [inventory, setInventory] = useState<InventoryRow[]>([]);
   const [users, setUsers] = useState<UserProfileRow[]>([]);
   const [transactions, setTransactions] = useState<TransactionRow[]>([]);
   const [financeFilter, setFinanceFilter] = useState<'all' | 'purchases' | 'deposits'>('all');
+
+  // SMS Service Pricing form & inline edits
+  const [smsCountryCode, setSmsCountryCode] = useState('');
+  const [smsCountryName, setSmsCountryName] = useState('');
+  const [smsServiceCode, setSmsServiceCode] = useState('');
+  const [smsServiceName, setSmsServiceName] = useState('');
+  const [smsPriceXaf, setSmsPriceXaf] = useState('');
+  const [smsIsActive, setSmsIsActive] = useState(true);
+  const [savingSms, setSavingSms] = useState(false);
+  const [smsPriceDrafts, setSmsPriceDrafts] = useState<Record<string, string>>({});
+  const [updatingSmsId, setUpdatingSmsId] = useState<string | null>(null);
+  const [deletingSmsId, setDeletingSmsId] = useState<string | null>(null);
 
   // New platform form
   const [platformName, setPlatformName] = useState('');
@@ -188,6 +214,7 @@ export default function AdminDashboardPage() {
       { data: platData },
       { data: dirData },
       { data: tierData },
+      { data: smsData },
       { data: invData },
       { data: usersData },
       { data: txData },
@@ -195,6 +222,11 @@ export default function AdminDashboardPage() {
       supabase.from('platforms').select('*').order('name'),
       supabase.from('platform_directories').select('*').order('sort_order', { ascending: true }),
       supabase.from('age_tiers').select('*').order('price_xaf', { ascending: true }),
+      supabase
+        .from('sms_service_pricing')
+        .select('*')
+        .order('country_name', { ascending: true })
+        .order('service_name', { ascending: true }),
       supabase
         .from('account_inventory')
         .select('*')
@@ -211,10 +243,19 @@ export default function AdminDashboardPage() {
     const pList = (platData || []) as Platform[];
     const dList = (dirData || []) as PlatformDirectory[];
     const tList = (tierData || []) as AgeTier[];
+    const sList = (smsData || []) as SmsServicePricingRow[];
 
     setPlatforms(pList);
     setDirectories(dList);
     setAgeTiers(tList);
+    setSmsPricing(sList);
+    setSmsPriceDrafts((prev) => {
+      const next: Record<string, string> = {};
+      for (const row of sList) {
+        next[row.id] = prev[row.id] !== undefined ? prev[row.id] : String(row.retail_price_xaf);
+      }
+      return next;
+    });
     setInventory((invData || []) as InventoryRow[]);
     setUsers(
       ((usersData || []) as UserProfileRow[]).map((u) => ({
@@ -279,7 +320,7 @@ export default function AdminDashboardPage() {
   }, [router, supabase, fetchAdminTables]);
 
   useEffect(() => {
-    verifyAndLoad();
+    void verifyAndLoad();
   }, [verifyAndLoad]);
 
   useEffect(() => {
@@ -288,7 +329,7 @@ export default function AdminDashboardPage() {
     const scheduleSync = () => {
       if (syncTimerRef.current) clearTimeout(syncTimerRef.current);
       syncTimerRef.current = setTimeout(() => {
-        fetchAdminTables();
+        void fetchAdminTables();
       }, 250);
     };
 
@@ -301,6 +342,12 @@ export default function AdminDashboardPage() {
         scheduleSync
       )
       .on('postgres_changes', { event: '*', schema: 'public', table: 'age_tiers' }, scheduleSync)
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'sms_service_pricing' },
+        scheduleSync
+      )
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'sms_number_orders' }, scheduleSync)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'transactions' }, scheduleSync)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'profiles' }, scheduleSync)
       .on(
@@ -312,7 +359,7 @@ export default function AdminDashboardPage() {
 
     return () => {
       if (syncTimerRef.current) clearTimeout(syncTimerRef.current);
-      supabase.removeChannel(channel);
+      void supabase.removeChannel(channel);
     };
   }, [authorized, supabase, fetchAdminTables]);
 
@@ -370,7 +417,121 @@ export default function AdminDashboardPage() {
     clearAlerts();
     await fetchAdminTables();
     setRefreshing(false);
-    setStatusMsg('Dashboard & financial records synced.');
+    setStatusMsg('Catalog, SMS pricing, and financial records synced with client dashboard.');
+  };
+
+  const handleSaveSmsService = async (e: React.FormEvent) => {
+    e.preventDefault();
+    clearAlerts();
+
+    const cleanCountryCode = smsCountryCode.trim().toUpperCase();
+    const cleanCountryName = smsCountryName.replace(/\s*\([A-Z]{2,8}\)\s*$/i, '').trim();
+    const cleanServiceCode = smsServiceCode.trim().toLowerCase();
+    const cleanServiceName = smsServiceName.trim();
+    const priceNum = Number(smsPriceXaf);
+
+    if (
+      !cleanCountryCode ||
+      !cleanCountryName ||
+      !cleanServiceCode ||
+      !cleanServiceName ||
+      !Number.isFinite(priceNum) ||
+      priceNum <= 0
+    ) {
+      setErrorMsg(
+        'Enter country code (e.g., US, GB), country name, service code (e.g., whatsapp, telegram), service name, and a valid XAF price.'
+      );
+      return;
+    }
+
+    setSavingSms(true);
+    const { error } = await supabase.from('sms_service_pricing').upsert(
+      {
+        country_code: cleanCountryCode,
+        country_name: cleanCountryName,
+        service_code: cleanServiceCode,
+        service_name: cleanServiceName,
+        retail_price_xaf: priceNum,
+        is_active: smsIsActive,
+      },
+      { onConflict: 'country_code,service_code' }
+    );
+    setSavingSms(false);
+
+    if (error) {
+      setErrorMsg(`Failed to save SMS service pricing: ${error.message}`);
+      return;
+    }
+
+    setSmsServiceCode('');
+    setSmsServiceName('');
+    setSmsPriceXaf('');
+    setSmsIsActive(true);
+    setStatusMsg(
+      `Saved ${cleanServiceName} (${cleanCountryName}) at ${priceNum.toLocaleString()} XAF for the SMS tab.`
+    );
+    await fetchAdminTables();
+  };
+
+  const handleUpdateSmsPrice = async (row: SmsServicePricingRow) => {
+    clearAlerts();
+    const nextPrice = Number(smsPriceDrafts[row.id] ?? row.retail_price_xaf);
+    if (!Number.isFinite(nextPrice) || nextPrice <= 0) {
+      setErrorMsg(`Enter a valid XAF price for ${row.service_name} (${row.country_name}).`);
+      return;
+    }
+
+    setUpdatingSmsId(row.id);
+    const { error } = await supabase
+      .from('sms_service_pricing')
+      .update({ retail_price_xaf: nextPrice })
+      .eq('id', row.id);
+    setUpdatingSmsId(null);
+
+    if (error) {
+      setErrorMsg(error.message);
+      return;
+    }
+
+    setStatusMsg(
+      `Updated ${row.service_name} (${row.country_name}) to ${nextPrice.toLocaleString()} XAF.`
+    );
+    await fetchAdminTables();
+  };
+
+  const handleToggleSmsActive = async (row: SmsServicePricingRow) => {
+    clearAlerts();
+    setUpdatingSmsId(row.id);
+    const { error } = await supabase
+      .from('sms_service_pricing')
+      .update({ is_active: !row.is_active })
+      .eq('id', row.id);
+    setUpdatingSmsId(null);
+
+    if (error) {
+      setErrorMsg(error.message);
+      return;
+    }
+
+    setStatusMsg(
+      `${!row.is_active ? 'Enabled' : 'Disabled'} ${row.service_name} for ${row.country_name}.`
+    );
+    await fetchAdminTables();
+  };
+
+  const handleDeleteSmsService = async (row: SmsServicePricingRow) => {
+    clearAlerts();
+    setDeletingSmsId(row.id);
+    const { error } = await supabase.from('sms_service_pricing').delete().eq('id', row.id);
+    setDeletingSmsId(null);
+
+    if (error) {
+      setErrorMsg(error.message);
+      return;
+    }
+
+    setStatusMsg(`Removed ${row.service_name} (${row.country_name}) from SMS pricing.`);
+    await fetchAdminTables();
   };
 
   const handleAddPlatform = async (e: React.FormEvent) => {
@@ -856,6 +1017,7 @@ export default function AdminDashboardPage() {
 
   const availableCount = inventory.filter((i) => i.status === 'available').length;
   const soldCount = inventory.filter((i) => i.status === 'sold').length;
+  const activeSmsCount = smsPricing.filter((s) => s.is_active).length;
 
   const isSuccessStatus = (s: string) =>
     ['completed', 'successful', 'paid'].includes((s || '').toLowerCase());
@@ -863,6 +1025,7 @@ export default function AdminDashboardPage() {
     ['deposit', 'topup', 'top_up', 'fapshi_topup'].includes((t || '').toLowerCase());
   const isPurchaseType = (t: string) =>
     ['purchase', 'order', 'buy'].includes((t || '').toLowerCase());
+  const isRefundType = (t: string) => (t || '').toLowerCase() === 'refund';
 
   const totalDepositsXaf = transactions
     .filter((tx) => isDepositType(tx.type) && isSuccessStatus(tx.status))
@@ -878,12 +1041,12 @@ export default function AdminDashboardPage() {
 
   const filteredTransactions = transactions.filter((tx) => {
     if (financeFilter === 'purchases') return isPurchaseType(tx.type);
-    if (financeFilter === 'deposits') return isDepositType(tx.type);
+    if (financeFilter === 'deposits') return isDepositType(tx.type) || isRefundType(tx.type);
     return true;
   });
 
   const adminTabs = [
-    { id: 'catalog', label: 'Platforms, Directories & Tiers', shortLabel: 'Catalog', icon: Layers },
+    { id: 'catalog', label: 'Catalog & SMS Pricing', shortLabel: 'Catalog', icon: Layers },
     { id: 'upload', label: 'Upload Logins', shortLabel: 'Upload', icon: KeyRound },
     { id: 'inventory', label: 'Inventory', shortLabel: 'Stock', icon: PackageCheck },
     { id: 'finance', label: 'Finance & Purchase Reports', shortLabel: 'Finance', icon: Wallet },
@@ -897,7 +1060,7 @@ export default function AdminDashboardPage() {
         <div className="max-w-6xl mx-auto px-3 sm:px-6 min-h-16 py-2 flex flex-wrap items-center justify-between gap-2 sm:gap-4">
           <div className="flex items-center gap-2 font-bold text-base sm:text-lg min-w-0">
             <ShieldCheck className="w-5 h-5 sm:w-6 sm:h-6 text-emerald-400 shrink-0" />
-            <span className="truncate">SocialVault</span>
+            <span className="truncate">Social Vault</span>
             <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30 shrink-0">
               Admin
             </span>
@@ -927,7 +1090,7 @@ export default function AdminDashboardPage() {
       </header>
 
       <main className="max-w-6xl mx-auto px-3 sm:px-6 py-6 sm:py-8 space-y-6">
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 sm:gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 sm:gap-4">
           <div className="rounded-2xl bg-slate-900 border border-slate-800 p-4 min-w-0">
             <div className="text-xs text-slate-400">Fapshi Deposits Paid</div>
             <div className="text-lg sm:text-xl font-extrabold text-emerald-400 mt-1 break-words">
@@ -952,14 +1115,24 @@ export default function AdminDashboardPage() {
           <div className="rounded-2xl bg-slate-900 border border-slate-800 p-4 min-w-0">
             <div className="text-xs text-slate-400">Available / Sold Stock</div>
             <div className="text-lg sm:text-xl font-extrabold text-white mt-1">
-              {availableCount} <span className="text-xs font-normal text-slate-400">/ {soldCount}</span>
+              {availableCount}{' '}
+              <span className="text-xs font-normal text-slate-400">/ {soldCount}</span>
             </div>
           </div>
 
-          <div className="rounded-2xl bg-slate-900 border border-slate-800 p-4 sm:col-span-2 lg:col-span-1 min-w-0">
+          <div className="rounded-2xl bg-slate-900 border border-slate-800 p-4 min-w-0">
+            <div className="text-xs text-slate-400">Active SMS Services</div>
+            <div className="text-lg sm:text-xl font-extrabold text-emerald-300 mt-1">
+              {activeSmsCount}{' '}
+              <span className="text-xs font-normal text-slate-400">/ {smsPricing.length}</span>
+            </div>
+          </div>
+
+          <div className="rounded-2xl bg-slate-900 border border-slate-800 p-4 min-w-0">
             <div className="text-xs text-slate-400">Platforms / Users</div>
             <div className="text-lg sm:text-xl font-extrabold text-white mt-1">
-              {platforms.length} <span className="text-xs font-normal text-slate-400">/ {users.length}</span>
+              {platforms.length}{' '}
+              <span className="text-xs font-normal text-slate-400">/ {users.length}</span>
             </div>
           </div>
         </div>
@@ -999,11 +1172,157 @@ export default function AdminDashboardPage() {
 
         {activeTab === 'catalog' && (
           <div className="space-y-6">
+            {/* Virtual SMS Numbers Country & Service Pricing */}
+            <div className="rounded-2xl bg-slate-900 border border-slate-800 p-4 sm:p-6 space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <PhoneCall className="w-4 h-4 text-emerald-400 shrink-0" />
+                  <h2 className="text-sm sm:text-base font-bold text-white">
+                    Virtual SMS Numbers — Countries, Services &amp; XAF Prices
+                  </h2>
+                </div>
+                <span className="text-xs text-slate-400">
+                  Feeds client dashboard <strong className="text-emerald-400">SMS</strong> tab (
+                  <code className="text-slate-300">sms_service_pricing</code>)
+                </span>
+              </div>
+
+              <form onSubmit={handleSaveSmsService} className="space-y-3">
+                <SmsServiceSelector
+                  countryCode={smsCountryCode}
+                  countryName={smsCountryName}
+                  serviceCode={smsServiceCode}
+                  serviceName={smsServiceName}
+                  onChangeCountry={(code, name) => {
+                    setSmsCountryCode(code);
+                    setSmsCountryName(name);
+                  }}
+                  onChangeService={(code, name) => {
+                    setSmsServiceCode(code);
+                    setSmsServiceName(name);
+                  }}
+                />
+
+                <div className="max-w-xs">
+                  <label className="block text-xs text-slate-400 mb-1">Price (XAF)</label>
+                  <input
+                    type="number"
+                    min={1}
+                    required
+                    placeholder="e.g., 2500"
+                    value={smsPriceXaf}
+                    onChange={(e) => setSmsPriceXaf(e.target.value)}
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-sm text-white"
+                  />
+                </div>
+
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
+                  <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={smsIsActive}
+                      onChange={(e) => setSmsIsActive(e.target.checked)}
+                      className="rounded border-slate-700 bg-slate-950 text-emerald-500"
+                    />
+                    <span>Active &amp; visible to clients on the SMS tab</span>
+                  </label>
+
+                  <button
+                    type="submit"
+                    disabled={savingSms}
+                    className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-bold text-xs cursor-pointer"
+                  >
+                    {savingSms ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <Plus className="w-4 h-4" />
+                    )}
+                    <span>{savingSms ? 'Saving...' : 'Add / Update SMS Service'}</span>
+                  </button>
+                </div>
+              </form>
+
+              <div className="pt-4 border-t border-slate-800 space-y-2">
+                <div className="text-xs font-semibold text-slate-400">
+                  Configured SMS Services ({smsPricing.length})
+                </div>
+                {smsPricing.length === 0 ? (
+                  <p className="text-xs text-slate-500 py-2">
+                    No SMS countries or services configured yet. Add one above to make it appear on the client SMS tab.
+                  </p>
+                ) : (
+                  smsPricing.map((row) => (
+                    <div
+                      key={row.id}
+                      className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 bg-slate-950 border border-slate-800/90 px-3.5 py-2.5 rounded-xl text-xs"
+                    >
+                      <div className="min-w-0">
+                        <span className="font-semibold text-emerald-400 mr-2">
+                          {row.country_name} ({row.country_code})
+                        </span>
+                        <span className="font-bold text-white">{row.service_name}</span>
+                        <span className="ml-2 font-mono text-[11px] text-slate-400">
+                          [{row.service_code}]
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-end gap-2 shrink-0">
+                        <input
+                          type="number"
+                          min={1}
+                          value={smsPriceDrafts[row.id] ?? String(row.retail_price_xaf)}
+                          onChange={(e) =>
+                            setSmsPriceDrafts((prev) => ({ ...prev, [row.id]: e.target.value }))
+                          }
+                          className="w-28 px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white font-semibold text-xs"
+                        />
+                        <button
+                          type="button"
+                          disabled={updatingSmsId === row.id}
+                          onClick={() => void handleUpdateSmsPrice(row)}
+                          className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-emerald-300 font-semibold cursor-pointer"
+                        >
+                          Save Price
+                        </button>
+                        <button
+                          type="button"
+                          disabled={updatingSmsId === row.id}
+                          onClick={() => void handleToggleSmsActive(row)}
+                          className={`px-2.5 py-1.5 rounded-lg font-semibold cursor-pointer ${
+                            row.is_active
+                              ? 'bg-emerald-500/15 text-emerald-400'
+                              : 'bg-slate-800 text-slate-400'
+                          }`}
+                        >
+                          {row.is_active ? 'Active' : 'Inactive'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={deletingSmsId === row.id}
+                          onClick={() => void handleDeleteSmsService(row)}
+                          title={`Delete ${row.service_name} (${row.country_name})`}
+                          className="p-1.5 rounded-lg bg-red-500/10 hover:bg-red-500/20 text-red-400 border border-red-500/30 disabled:opacity-50 cursor-pointer"
+                        >
+                          {deletingSmsId === row.id ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Trash2 className="w-3.5 h-3.5" />
+                          )}
+                        </button>
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
               {/* Create Main Platform */}
               <div className="rounded-2xl bg-slate-900 border border-slate-800 p-4 sm:p-6 space-y-4 min-w-0">
                 <div className="flex items-center justify-between gap-3">
-                  <h2 className="text-sm sm:text-base font-bold text-white">Add Main Platform</h2>
+                  <h2 className="text-sm sm:text-base font-bold text-white">
+                    Add Platform (Buy Logins)
+                  </h2>
                   <PlatformIcon
                     name={platformName || 'App'}
                     iconKey={platformIconKey}
@@ -1140,7 +1459,7 @@ export default function AdminDashboardPage() {
                         <div className="flex items-center justify-end gap-2 shrink-0">
                           <button
                             type="button"
-                            onClick={() => handleTogglePlatformActive(p)}
+                            onClick={() => void handleTogglePlatformActive(p)}
                             className={`px-2.5 py-1 rounded-lg font-semibold cursor-pointer ${
                               p.is_active
                                 ? 'bg-emerald-500/15 text-emerald-400'
@@ -1152,7 +1471,7 @@ export default function AdminDashboardPage() {
                           <button
                             type="button"
                             disabled={deletingPlatformId === p.id}
-                            onClick={() => handleDeletePlatform(p)}
+                            onClick={() => void handleDeletePlatform(p)}
                             title={`Delete ${p.name} and everything under it`}
                             className="p-1.5 rounded-lg bg-red-500/10 hover:bg-red-500/20 text-red-400 border border-red-500/30 disabled:opacity-50 cursor-pointer"
                           >
@@ -1342,7 +1661,7 @@ export default function AdminDashboardPage() {
                           <button
                             type="button"
                             disabled={deletingDirId === d.id}
-                            onClick={() => handleDeleteDirectory(d)}
+                            onClick={() => void handleDeleteDirectory(d)}
                             className="p-1.5 rounded-lg bg-red-500/10 hover:bg-red-500/20 text-red-400 border border-red-500/30 cursor-pointer shrink-0"
                           >
                             <Trash2 className="w-3.5 h-3.5" />
@@ -1470,7 +1789,7 @@ export default function AdminDashboardPage() {
                               <button
                                 type="button"
                                 disabled={deletingTierId === t.id}
-                                onClick={() => handleDeleteAgeTier(t, pName)}
+                                onClick={() => void handleDeleteAgeTier(t, pName)}
                                 title={`Delete ${t.label}`}
                                 className="p-1.5 rounded-lg bg-red-500/10 hover:bg-red-500/20 text-red-400 border border-red-500/30 disabled:opacity-50 cursor-pointer"
                               >
@@ -1684,10 +2003,10 @@ export default function AdminDashboardPage() {
             <div className="p-4 sm:p-5 border-b border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="min-w-0">
                 <h2 className="text-sm sm:text-base font-bold text-white">
-                  Synced Client Payments &amp; Permanent Purchase History
+                  Synced Client Payments, SMS Refunds &amp; Permanent Purchase History
                 </h2>
                 <p className="text-xs text-slate-400 mt-0.5 leading-relaxed">
-                  Every Fapshi wallet top-up and account purchase reflects here in real time and remains archived even if a platform is deleted.
+                  Every Fapshi wallet top-up, SMS refund, and account purchase reflects here in real time and remains archived even if a platform is deleted.
                 </p>
               </div>
 
@@ -1723,7 +2042,7 @@ export default function AdminDashboardPage() {
                       : 'text-slate-400 hover:text-white'
                   }`}
                 >
-                  Fapshi Top-Ups
+                  Top-Ups &amp; Refunds
                 </button>
               </div>
             </div>
@@ -1736,13 +2055,16 @@ export default function AdminDashboardPage() {
               ) : (
                 filteredTransactions.map((tx) => {
                   const isPurchase = isPurchaseType(tx.type);
+                  const isRefund = isRefundType(tx.type);
                   const success = isSuccessStatus(tx.status);
                   const email = tx.buyer_email || userEmailMap[tx.user_id] || tx.user_id;
                   const txAmount = Math.abs(resolveTxAmountXaf(tx));
                   const itemLabel = isPurchase
                     ? resolvePurchaseLabel(tx)
-                    : tx.description ||
-                      `Fapshi Wallet Top-Up${tx.fapshi_trans_id ? ` (${tx.fapshi_trans_id})` : ''}`;
+                    : isRefund
+                      ? tx.description || 'SMS Order Refund'
+                      : tx.description ||
+                        `Fapshi Wallet Top-Up${tx.fapshi_trans_id ? ` (${tx.fapshi_trans_id})` : ''}`;
 
                   return (
                     <div
@@ -1755,10 +2077,12 @@ export default function AdminDashboardPage() {
                             className={`px-2 py-0.5 rounded-full font-semibold uppercase text-[10px] shrink-0 ${
                               isPurchase
                                 ? 'bg-sky-500/15 text-sky-300'
-                                : 'bg-emerald-500/15 text-emerald-300'
+                                : isRefund
+                                  ? 'bg-amber-500/15 text-amber-300'
+                                  : 'bg-emerald-500/15 text-emerald-300'
                             }`}
                           >
-                            {isPurchase ? 'Purchase' : 'Fapshi Deposit'}
+                            {isPurchase ? 'Purchase' : isRefund ? 'SMS Refund' : 'Fapshi Deposit'}
                           </span>
                           <span className="font-bold text-white break-all">{email}</span>
                           <span className="text-slate-500 hidden sm:inline">&bull;</span>
@@ -1773,7 +2097,11 @@ export default function AdminDashboardPage() {
                       <div className="flex items-center justify-between sm:justify-end gap-3 shrink-0">
                         <span
                           className={`text-sm font-extrabold whitespace-nowrap ${
-                            isPurchase ? 'text-sky-400' : 'text-emerald-400'
+                            isPurchase
+                              ? 'text-sky-400'
+                              : isRefund
+                                ? 'text-amber-300'
+                                : 'text-emerald-400'
                           }`}
                         >
                           {txAmount.toLocaleString()} XAF
@@ -1861,7 +2189,7 @@ export default function AdminDashboardPage() {
                       <button
                         type="button"
                         disabled={togglingUserId === u.id}
-                        onClick={() => handleToggleSuspension(u)}
+                        onClick={() => void handleToggleSuspension(u)}
                         className={`inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl font-bold text-xs transition cursor-pointer whitespace-nowrap ${
                           u.is_suspended
                             ? 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'

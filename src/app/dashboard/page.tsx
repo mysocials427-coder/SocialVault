@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState, useCallback, Suspense, useMemo } from 'react';
+import { useEffect, useState, useCallback, useRef, Suspense, useMemo } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { createClient } from '@/lib/supabase/client';
 import ForgotPasswordModal from '@/components/ForgotPasswordModal';
@@ -11,7 +11,6 @@ import {
   Plus,
   ShoppingBag,
   BookOpen,
-  History,
   UserCircle2,
   LogOut,
   CheckCircle2,
@@ -40,6 +39,8 @@ import {
   Mail,
   ArrowLeft,
   ExternalLink,
+  Search,
+  History,
 } from 'lucide-react';
 
 const SUPPORT_WHATSAPP_NUMBER = '237673275906';
@@ -114,7 +115,7 @@ interface PurchasedAccount {
 
 interface TransactionItem {
   id: string;
-  type: 'topup' | 'purchase' | string;
+  type: 'topup' | 'purchase' | 'refund' | 'debit' | string;
   amount_xaf?: number | null;
   amount?: number | null;
   status: 'pending' | 'successful' | 'completed' | 'failed' | string;
@@ -127,6 +128,33 @@ interface AdminBroadcastNotification {
   title: string;
   message: string;
   category?: 'promotion' | 'restock' | 'platform' | 'system';
+  created_at: string;
+}
+
+interface SmsPricingItem {
+  id: string;
+  country_code: string;
+  country_name: string;
+  service_code: string;
+  service_name: string;
+  retail_price_xaf: number;
+  is_active: boolean;
+}
+
+interface SmsNumberOrder {
+  id: string;
+  provider_order_id: string | null;
+  country_code: string;
+  country_name: string;
+  service_code: string;
+  service_name: string;
+  phone_number: string | null;
+  price_xaf: number;
+  status: 'pending' | 'received' | 'completed' | 'expired' | 'canceled' | 'refunded' | string;
+  sms_code: string | null;
+  sms_text: string | null;
+  refunded_at?: string | null;
+  expires_at: string;
   created_at: string;
 }
 
@@ -212,14 +240,28 @@ function ClientDashboardContent() {
   const [library, setLibrary] = useState<PurchasedAccount[]>([]);
   const [transactions, setTransactions] = useState<TransactionItem[]>([]);
   const [broadcasts, setBroadcasts] = useState<AdminBroadcastNotification[]>([]);
+  const [smsPricing, setSmsPricing] = useState<SmsPricingItem[]>([]);
+  const [smsOrders, setSmsOrders] = useState<SmsNumberOrder[]>([]);
 
   const [activePlatformId, setActivePlatformId] = useState<string | null>(null);
   const [selectedDirectoryId, setSelectedDirectoryId] = useState<string>('');
   const [selectedTierId, setSelectedTierId] = useState<string>('');
-  const [activeTab, setActiveTab] = useState<'store' | 'library' | 'profile'>('store');
+  const [activeTab, setActiveTab] = useState<'store' | 'sms' | 'library' | 'profile'>('store');
   const [profileSection, setProfileSection] = useState<ProfileSection>('menu');
 
-  const [loading, setLoading] = useState(true);
+  const [smsCountrySearch, setSmsCountrySearch] = useState('');
+  const [smsCountryDropdownOpen, setSmsCountryDropdownOpen] = useState(false);
+  const [selectedSmsCountryCode, setSelectedSmsCountryCode] = useState<string>('');
+  const [smsServiceSearch, setSmsServiceSearch] = useState('');
+  const [smsServiceDropdownOpen, setSmsServiceDropdownOpen] = useState(false);
+  const [selectedSmsPricingId, setSelectedSmsPricingId] = useState<string>('');
+  const [orderingSms, setOrderingSms] = useState(false);
+  const [smsActionOrderId, setSmsActionOrderId] = useState<string | null>(null);
+  const [nowTick, setNowTick] = useState<number>(() => Date.now());
+  const autoCheckedOrderIdsRef = useRef<Set<string>>(new Set());
+
+  const [authChecking, setAuthChecking] = useState(true);
+  const [syncingData, setSyncingData] = useState(false);
   const [verifyingTopup, setVerifyingTopup] = useState(false);
   const [isLoggingOut, setIsLoggingOut] = useState(false);
   const [bannerError, setBannerError] = useState<string | null>(null);
@@ -271,6 +313,11 @@ function ClientDashboardContent() {
   const [sendingSupport, setSendingSupport] = useState(false);
   const [supportFeedback, setSupportFeedback] = useState<string | null>(null);
   const [supportError, setSupportError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const interval = window.setInterval(() => setNowTick(Date.now()), 1000);
+    return () => window.clearInterval(interval);
+  }, []);
 
   const applyTheme = useCallback((nextTheme: 'dark' | 'light') => {
     const root = document.documentElement;
@@ -405,86 +452,130 @@ function ClientDashboardContent() {
   };
 
   const loadDashboardData = useCallback(
-    async (showSpinner = false) => {
-      if (showSpinner) setLoading(true);
+    async (showSyncIndicator = false) => {
+      if (showSyncIndicator) setSyncingData(true);
 
-      const {
-        data: { user },
-      } = await supabase.auth.getUser();
+      try {
+        const {
+          data: { user },
+        } = await supabase.auth.getUser();
 
-      if (!user) {
-        router.replace('/login');
-        return;
-      }
-
-      const [
-        { data: profileData },
-        { data: platformsData },
-        { data: directoriesData },
-        { data: tiersData },
-        { data: libraryData },
-        { data: txData },
-        { data: broadcastsData },
-      ] = await Promise.all([
-        supabase.from('profiles').select('*').eq('id', user.id).single(),
-        supabase.from('platforms').select('*').eq('is_active', true).order('name'),
-        supabase
-          .from('platform_directories')
-          .select('*')
-          .eq('is_active', true)
-          .order('sort_order', { ascending: true }),
-        supabase.from('age_tiers').select('*').order('price_xaf', { ascending: true }),
-        supabase
-          .from('account_inventory')
-          .select(
-            'id, platform_id, age_tier_id, directory_id, credentials, purchased_at, platforms(name), age_tiers(label)'
-          )
-          .eq('buyer_id', user.id)
-          .eq('status', 'sold')
-          .order('purchased_at', { ascending: false }),
-        supabase
-          .from('transactions')
-          .select('*')
-          .eq('user_id', user.id)
-          .order('created_at', { ascending: false })
-          .limit(100),
-        supabase
-          .from('admin_notifications')
-          .select('*')
-          .order('created_at', { ascending: false })
-          .limit(20),
-      ]);
-
-      if (profileData) {
-        const normalizedProfile: Profile = {
-          ...profileData,
-          email: user.email || profileData.email,
-          wallet_balance: Number(profileData.wallet_balance || 0),
-        };
-        setProfile(normalizedProfile);
-        setFullNameInput(
-          normalizedProfile.full_name ||
-            (user.user_metadata?.full_name as string | undefined) ||
-            ''
-        );
-        setEmailInput(user.email || normalizedProfile.email || '');
-        if (typeof normalizedProfile.notifications_enabled === 'boolean') {
-          setNotificationsEnabled(normalizedProfile.notifications_enabled);
+        if (!user) {
+          setAuthChecking(false);
+          router.replace('/login');
+          return;
         }
+
+        setAuthChecking(false);
+
+        const [
+          { data: profileData },
+          { data: platformsData },
+          { data: directoriesData },
+          { data: tiersData },
+          { data: libraryData },
+          { data: txData },
+          { data: broadcastsData },
+          { data: smsPricingData },
+          { data: smsOrdersData },
+        ] = await Promise.all([
+          supabase.from('profiles').select('*').eq('id', user.id).maybeSingle(),
+          supabase.from('platforms').select('*').eq('is_active', true).order('name'),
+          supabase
+            .from('platform_directories')
+            .select('*')
+            .eq('is_active', true)
+            .order('sort_order', { ascending: true }),
+          supabase.from('age_tiers').select('*').order('price_xaf', { ascending: true }),
+          supabase
+            .from('account_inventory')
+            .select(
+              'id, platform_id, age_tier_id, directory_id, credentials, purchased_at, platforms(name), age_tiers(label)'
+            )
+            .eq('buyer_id', user.id)
+            .eq('status', 'sold')
+            .order('purchased_at', { ascending: false }),
+          supabase
+            .from('transactions')
+            .select('*')
+            .eq('user_id', user.id)
+            .order('created_at', { ascending: false })
+            .limit(100),
+          supabase
+            .from('admin_notifications')
+            .select('*')
+            .order('created_at', { ascending: false })
+            .limit(20),
+          supabase
+            .from('sms_service_pricing')
+            .select('*')
+            .eq('is_active', true)
+            .order('country_name', { ascending: true })
+            .order('service_name', { ascending: true }),
+          supabase
+            .from('sms_number_orders')
+            .select('*')
+            .eq('user_id', user.id)
+            .order('created_at', { ascending: false })
+            .limit(30),
+        ]);
+
+        const resolvedEmail = user.email || profileData?.email || '';
+        const resolvedName =
+          profileData?.full_name ||
+          (user.user_metadata?.full_name as string | undefined) ||
+          '';
+
+        setProfile((prev) => ({
+          id: user.id,
+          email: resolvedEmail,
+          full_name: resolvedName || prev?.full_name || null,
+          role: profileData?.role || prev?.role || 'client',
+          wallet_balance:
+            profileData?.wallet_balance !== undefined && profileData?.wallet_balance !== null
+              ? Number(profileData.wallet_balance)
+              : Number(prev?.wallet_balance ?? 0),
+          notifications_enabled:
+            typeof profileData?.notifications_enabled === 'boolean'
+              ? profileData.notifications_enabled
+              : prev?.notifications_enabled,
+        }));
+
+        setFullNameInput((prev) => prev || resolvedName);
+        setEmailInput((prev) => prev || resolvedEmail);
+        if (typeof profileData?.notifications_enabled === 'boolean') {
+          setNotificationsEnabled(profileData.notifications_enabled);
+        }
+
+        const activePlatforms = (platformsData || []) as Platform[];
+        setPlatforms(activePlatforms);
+        setActivePlatformId((prev) =>
+          prev && activePlatforms.some((p) => p.id === prev) ? prev : null
+        );
+
+        setDirectories((directoriesData || []) as PlatformDirectory[]);
+        setAgeTiers((tiersData || []) as AgeTier[]);
+        setLibrary((libraryData || []) as unknown as PurchasedAccount[]);
+        setTransactions((txData || []) as TransactionItem[]);
+        setBroadcasts((broadcastsData || []) as AdminBroadcastNotification[]);
+
+        const pricingRows = (smsPricingData || []) as SmsPricingItem[];
+        setSmsPricing(pricingRows);
+        setSmsOrders((smsOrdersData || []) as SmsNumberOrder[]);
+
+        setSelectedSmsCountryCode((prevCountry) => {
+          if (!prevCountry) return '';
+          return pricingRows.some((r) => r.country_code === prevCountry) ? prevCountry : '';
+        });
+
+        setSelectedSmsPricingId((prevPricingId) => {
+          if (!prevPricingId) return '';
+          return pricingRows.some((r) => r.id === prevPricingId) ? prevPricingId : '';
+        });
+      } finally {
+        setAuthChecking(false);
+        setSyncingData(false);
       }
-
-      const activePlatforms = (platformsData || []) as Platform[];
-      setPlatforms(activePlatforms);
-      setActivePlatformId((prev) =>
-        prev && activePlatforms.some((p) => p.id === prev) ? prev : null
-      );
-
-      setDirectories((directoriesData || []) as PlatformDirectory[]);
-      setAgeTiers((tiersData || []) as AgeTier[]);
-      setLibrary((libraryData || []) as unknown as PurchasedAccount[]);
-      setTransactions((txData || []) as TransactionItem[]);
-      setBroadcasts((broadcastsData || []) as AdminBroadcastNotification[]);
-      setLoading(false);
     },
     [router, supabase]
   );
@@ -527,6 +618,12 @@ function ClientDashboardContent() {
           void loadDashboardData(false);
         }
       )
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'sms_service_pricing' }, () => {
+        void loadDashboardData(false);
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'sms_number_orders' }, () => {
+        void loadDashboardData(false);
+      })
       .subscribe();
 
     return () => {
@@ -537,67 +634,43 @@ function ClientDashboardContent() {
   const verifyPendingTopups = useCallback(
     async (showFeedback = false, transactionId?: string) => {
       setVerifyingTopup(true);
+      setBannerError(null);
+      setBannerSuccess(null);
       try {
-        const maxAttempts = transactionId ? 12 : 1;
-
-        for (let attempt = 0; attempt < maxAttempts; attempt++) {
-          const res = await fetch('/api/topup/verify', {
-            method: 'POST',
-            ...(transactionId
-              ? {
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ transactionId }),
-                }
-              : {}),
-          });
-          const data = await res.json().catch(() => null);
-          if (!res.ok) {
-            throw new Error(data?.error || `Payment verification failed (${res.status}).`);
-          }
-
-          const errors = Array.isArray(data?.errors) ? data.errors.map(String) : [];
-          const confirmed =
-            data?.updated > 0 || data?.confirmed > 0 || data?.alreadyConfirmed;
-
-          if (confirmed || errors.length > 0 || data?.failed > 0 || data?.referenceMissing) {
-            await loadDashboardData(false);
-            if (showFeedback) {
-              if (errors.length > 0) {
-                const confirmedMessage = confirmed
-                  ? 'Payment confirmed, but some updates failed. '
-                  : '';
-                setBannerError(`${confirmedMessage}${errors.join(' ')}`);
-              } else if (confirmed) {
-                setBannerSuccess('Payment confirmed! Your wallet balance has been updated.');
-              } else if (data?.failed > 0) {
-                setBannerError('Fapshi reported that this payment failed or expired.');
-              } else {
-                setBannerError(
-                  'This top-up is missing its Fapshi reference and cannot be verified. Please contact support.'
-                );
+        const res = await fetch('/api/payments/verify', {
+          method: 'POST',
+          ...(transactionId
+            ? {
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ transactionId }),
               }
-            }
-            return;
-          }
+            : {}),
+        });
+        const data = await res.json().catch(() => null);
+        if (!res.ok) {
+          throw new Error(data?.error || `Payment verification failed (${res.status}).`);
+        }
 
-          if (data?.pending > 0 && attempt < maxAttempts - 1) {
-            await new Promise((resolve) => setTimeout(resolve, 2000));
-            continue;
-          }
+        if (typeof data?.wallet_balance === 'number') {
+          setProfile((prev) =>
+            prev ? { ...prev, wallet_balance: Number(data.wallet_balance) } : prev
+          );
+        }
 
-          await loadDashboardData(false);
-          if (showFeedback) {
-            if (data?.pending > 0) {
-              setBannerError(
-                'Fapshi is still confirming the payment. Your wallet will update when confirmation arrives.'
-              );
-            } else if (data?.checked > 0) {
-              setBannerError('Fapshi has not confirmed this payment yet. Please try again shortly.');
-            } else {
-              setBannerError('No pending top-up was found to verify. Check your transaction history.');
-            }
+        void loadDashboardData(false);
+
+        if (showFeedback) {
+          const refundedCount = Number(data?.refundedOrdersCount || 0);
+          if (data?.fapshiConfirmed === true) {
+            setBannerSuccess('Fapshi payment confirmed! Your wallet balance has been updated.');
+          } else if (refundedCount > 0) {
+            setBannerSuccess(
+              data?.message ||
+                `Refunded ${refundedCount} canceled SMS order(s) and updated your wallet balance.`
+            );
+          } else {
+            setBannerSuccess(data?.message || 'Wallet balance and SMS orders are up to date.');
           }
-          return;
         }
       } catch (err) {
         if (showFeedback) {
@@ -690,7 +763,7 @@ function ClientDashboardContent() {
     () =>
       transactions.filter(
         (tx) =>
-          (tx.type || '').toLowerCase() === 'purchase' &&
+          ['purchase', 'debit'].includes((tx.type || '').toLowerCase()) &&
           ['successful', 'completed', 'paid'].includes((tx.status || '').toLowerCase())
       ),
     [transactions]
@@ -764,6 +837,79 @@ function ClientDashboardContent() {
     }
   }, [tiersForSelection, selectedTierId]);
 
+  // All distinct countries in catalog (filter only when user types a non-empty filter different from the selected label)
+  const smsCountries = useMemo(() => {
+    const map = new Map<string, { code: string; name: string; count: number }>();
+    for (const row of smsPricing) {
+      const existing = map.get(row.country_code);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        map.set(row.country_code, {
+          code: row.country_code,
+          name: row.country_name,
+          count: 1,
+        });
+      }
+    }
+    const all = Array.from(map.values()).sort((a, b) => a.name.localeCompare(b.name));
+    const currentSelected = all.find((c) => c.code === selectedSmsCountryCode);
+    const selectedLabel = currentSelected ? `${currentSelected.name} (${currentSelected.code})` : '';
+    const trimmed = smsCountrySearch.trim();
+    const isShowingSelectedLabel = Boolean(selectedLabel && trimmed === selectedLabel);
+
+    if (!trimmed || isShowingSelectedLabel) {
+      return all;
+    }
+    const q = trimmed.toLowerCase();
+    return all.filter(
+      (c) => c.name.toLowerCase().includes(q) || c.code.toLowerCase().includes(q)
+    );
+  }, [smsPricing, smsCountrySearch, selectedSmsCountryCode]);
+
+  const selectedSmsCountryObj = useMemo(() => {
+    if (!selectedSmsCountryCode) return null;
+    const rows = smsPricing.filter((r) => r.country_code === selectedSmsCountryCode);
+    if (rows.length === 0) return null;
+    return {
+      code: selectedSmsCountryCode,
+      name: rows[0].country_name,
+      count: rows.length,
+    };
+  }, [smsPricing, selectedSmsCountryCode]);
+
+  // All services for the chosen country (filter only when user types something other than the currently selected service name)
+  const servicesForSelectedCountry = useMemo(() => {
+    if (!selectedSmsCountryCode) return [];
+    const forCountry = smsPricing
+      .filter((r) => r.country_code === selectedSmsCountryCode)
+      .sort((a, b) => a.service_name.localeCompare(b.service_name));
+
+    const currentService = forCountry.find((s) => s.id === selectedSmsPricingId);
+    const trimmed = smsServiceSearch.trim();
+    const isShowingSelectedService = Boolean(
+      currentService && trimmed === currentService.service_name
+    );
+
+    if (!trimmed || isShowingSelectedService) {
+      return forCountry;
+    }
+    const q = trimmed.toLowerCase();
+    return forCountry.filter(
+      (r) =>
+        r.service_name.toLowerCase().includes(q) || r.service_code.toLowerCase().includes(q)
+    );
+  }, [smsPricing, selectedSmsCountryCode, smsServiceSearch, selectedSmsPricingId]);
+
+  const selectedSmsItem = useMemo(() => {
+    if (!selectedSmsCountryCode || !selectedSmsPricingId) return null;
+    return (
+      smsPricing.find(
+        (r) => r.id === selectedSmsPricingId && r.country_code === selectedSmsCountryCode
+      ) || null
+    );
+  }, [smsPricing, selectedSmsCountryCode, selectedSmsPricingId]);
+
   const handleSelectPlatform = (platform: Platform) => {
     setBannerError(null);
     setDeliveredPopup(null);
@@ -830,6 +976,126 @@ function ClientDashboardContent() {
 
   const walletBalance = Number(profile?.wallet_balance ?? 0);
 
+  const handleOrderSmsNumber = async () => {
+    if (!selectedSmsItem) return;
+    setBannerError(null);
+    setBannerSuccess(null);
+
+    const canMakePayment = walletBalance > 0 && walletBalance >= selectedSmsItem.retail_price_xaf;
+    if (!canMakePayment) {
+      setBannerError(
+        `Insufficient wallet balance. Your balance is ${walletBalance.toLocaleString()} XAF and you need ${selectedSmsItem.retail_price_xaf.toLocaleString()} XAF.`
+      );
+      return;
+    }
+
+    setOrderingSms(true);
+    try {
+      const res = await fetch('/api/sms/order', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          countryCode: selectedSmsItem.country_code,
+          countryName: selectedSmsItem.country_name,
+          serviceCode: selectedSmsItem.service_code,
+          serviceName: selectedSmsItem.service_name,
+        }),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        throw new Error(data?.error || 'Could not order SMS number.');
+      }
+
+      if (data?.order) {
+        setSmsOrders((prev) => [data.order as SmsNumberOrder, ...prev]);
+      }
+      if (typeof data?.wallet_balance === 'number') {
+        setProfile((prev) =>
+          prev ? { ...prev, wallet_balance: Number(data.wallet_balance) } : prev
+        );
+      }
+
+      setBannerSuccess(
+        `Number allocated for ${selectedSmsItem.service_name} (${selectedSmsItem.country_name}). You are only charged once the SMS code arrives.`
+      );
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : 'SMS order failed.');
+    } finally {
+      setOrderingSms(false);
+    }
+  };
+
+  const handleCheckOrRefundSmsOrder = useCallback(
+    async (orderId: string, cancel = false) => {
+      setBannerError(null);
+      setBannerSuccess(null);
+      setSmsActionOrderId(orderId);
+      try {
+        const res = await fetch('/api/sms/status', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ orderId, cancel }),
+        });
+        const data = await res.json().catch(() => null);
+        if (!res.ok) {
+          throw new Error(data?.error || 'Failed to update SMS order.');
+        }
+
+        const updatedOrder = data?.order as SmsNumberOrder | undefined;
+        const updatedStatus = String(updatedOrder?.status || '');
+
+        if (updatedOrder) {
+          setSmsOrders((prev) =>
+            prev.map((row) => (row.id === orderId ? updatedOrder : row))
+          );
+        }
+        if (typeof data?.wallet_balance === 'number') {
+          setProfile((prev) =>
+            prev ? { ...prev, wallet_balance: Number(data.wallet_balance) } : prev
+          );
+        }
+
+        if ((updatedStatus === 'completed' || updatedStatus === 'received') && updatedOrder?.sms_code) {
+          setBannerSuccess(
+            `SMS code received: ${String(updatedOrder.sms_code)} — order marked completed.`
+          );
+        } else if (
+          updatedStatus === 'canceled' ||
+          updatedStatus === 'expired' ||
+          updatedStatus === 'refunded'
+        ) {
+          setBannerSuccess('Order closed and refunded automatically to your wallet balance.');
+        }
+
+        void loadDashboardData(false);
+      } catch (err) {
+        setBannerError(err instanceof Error ? err.message : 'Could not check SMS status.');
+      } finally {
+        setSmsActionOrderId(null);
+      }
+    },
+    [loadDashboardData]
+  );
+
+  // Automatically process expired pending SMS orders without requiring page refresh
+  useEffect(() => {
+    for (const ord of smsOrders) {
+      const isCompletedOrder =
+        ord.status === 'completed' ||
+        ord.status === 'received' ||
+        Boolean(ord.sms_code);
+      if (ord.status !== 'pending' || isCompletedOrder) continue;
+      if (smsActionOrderId === ord.id) continue;
+      if (autoCheckedOrderIdsRef.current.has(ord.id)) continue;
+
+      const expiresMs = new Date(ord.expires_at).getTime();
+      if (Number.isFinite(expiresMs) && nowTick >= expiresMs) {
+        autoCheckedOrderIdsRef.current.add(ord.id);
+        void handleCheckOrRefundSmsOrder(ord.id, false);
+      }
+    }
+  }, [nowTick, smsOrders, smsActionOrderId, handleCheckOrRefundSmsOrder]);
+
   const allNotifications = useMemo<FeedNotification[]>(() => {
     const items: FeedNotification[] = [];
 
@@ -845,12 +1111,21 @@ function ClientDashboardContent() {
           timestamp: ts,
           kind: 'deposit',
         });
+      } else if (tx.type === 'refund') {
+        items.push({
+          id: `tx-${tx.id}`,
+          title: 'SMS Order Refunded',
+          detail: `+${txAmt.toLocaleString()} XAF credited to wallet`,
+          time: new Date(tx.created_at).toLocaleString(),
+          timestamp: ts,
+          kind: 'deposit',
+        });
       } else {
         const { itemName, statusLabel } = getPurchaseSummary(tx);
         items.push({
           id: `tx-${tx.id}`,
           title: `${itemName} — ${statusLabel}`,
-          detail: `${txAmt.toLocaleString()} XAF deducted • ${statusLabel} • Saved in My Library`,
+          detail: `${txAmt.toLocaleString()} XAF deducted • ${statusLabel}`,
           time: new Date(tx.created_at).toLocaleString(),
           timestamp: ts,
           kind: 'purchase',
@@ -953,7 +1228,9 @@ function ClientDashboardContent() {
   const inviteMessage = useMemo(() => {
     const targetUrl =
       inviteLink ||
-      (typeof window !== 'undefined' ? `${window.location.origin}/login` : 'https://prosocialvault.com/login');
+      (typeof window !== 'undefined'
+        ? `${window.location.origin}/login`
+        : 'https://prosocialvault.com/login');
     return `Hey! Join me on Social Vault — open this link in your browser, add it to your Home Screen / bookmark it for quick access, and sign in to get started: ${targetUrl}`;
   }, [inviteLink]);
 
@@ -961,7 +1238,9 @@ function ClientDashboardContent() {
     setShareStatus(null);
     const targetUrl =
       inviteLink ||
-      (typeof window !== 'undefined' ? `${window.location.origin}/login` : 'https://prosocialvault.com/login');
+      (typeof window !== 'undefined'
+        ? `${window.location.origin}/login`
+        : 'https://prosocialvault.com/login');
 
     if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
       try {
@@ -1002,6 +1281,7 @@ function ClientDashboardContent() {
   const handleTopupSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setBannerError(null);
+    setBannerSuccess(null);
     const numericAmount = Number(topupAmount);
 
     if (!Number.isFinite(numericAmount) || numericAmount < 100) {
@@ -1017,14 +1297,15 @@ function ClientDashboardContent() {
         body: JSON.stringify({ amount: numericAmount }),
       });
 
-      const data = await res.json();
+      const data = await res.json().catch(() => null);
       if (!res.ok || !data?.paymentUrl) {
         setBannerError(data?.error || 'Failed to start Fapshi payment.');
         setInitiatingTopup(false);
         return;
       }
 
-      window.location.href = data.paymentUrl;
+      setTopupModalOpen(false);
+      window.location.assign(data.paymentUrl);
     } catch {
       setBannerError('Network error while starting Fapshi checkout.');
       setInitiatingTopup(false);
@@ -1249,6 +1530,8 @@ function ClientDashboardContent() {
     setLibrary([]);
     setTransactions([]);
     setBroadcasts([]);
+    setSmsPricing([]);
+    setSmsOrders([]);
 
     void supabase.auth
       .signOut({ scope: 'local' })
@@ -1263,15 +1546,9 @@ function ClientDashboardContent() {
 
     router.replace('/login');
     router.refresh();
-
-    window.setTimeout(() => {
-      if (window.location.pathname !== '/login') {
-        window.location.replace('/login');
-      }
-    }, 500);
   };
 
-  if (loading) {
+  if (authChecking) {
     return (
       <div className="min-h-screen w-full overflow-x-hidden bg-slate-950 text-slate-300 flex items-center justify-center gap-2 px-4">
         <Loader2 className="w-5 h-5 animate-spin text-emerald-400 shrink-0" />
@@ -1449,7 +1726,7 @@ function ClientDashboardContent() {
             </h1>
             <p className={`text-xs sm:text-base mt-1.5 max-w-2xl leading-relaxed break-words ${textMuted}`}>
               Top up your wallet via MTN or Orange Money with Fapshi, pick your platform and account age,
-              and get instant login credentials delivered straight to your screen and personal library.
+              order virtual SMS numbers, and get instant delivery to your screen and library.
             </p>
           </div>
 
@@ -1464,7 +1741,7 @@ function ClientDashboardContent() {
             </button>
             <button
               type="button"
-              onClick={() => verifyPendingTopups(true)}
+              onClick={() => void verifyPendingTopups(true)}
               disabled={verifyingTopup}
               aria-busy={verifyingTopup}
               className={`inline-flex w-full items-center justify-center gap-2 border font-medium px-3.5 sm:px-4 py-2.5 rounded-xl text-xs sm:text-sm transition cursor-pointer whitespace-nowrap ${buttonSecondary} ${instantButtonFeedback}`}
@@ -1521,13 +1798,19 @@ function ClientDashboardContent() {
         )}
 
         <div
-          className={`grid grid-cols-3 gap-2.5 sm:gap-3 pb-3 border-b w-full min-w-0 ${
+          className={`grid grid-cols-4 gap-2 sm:gap-3 pb-3 border-b w-full min-w-0 ${
             isDark ? 'border-slate-800' : 'border-[#918978]'
           }`}
         >
           {(
             [
-              { id: 'store', label: 'Buy', icon: ShoppingBag, badge: null },
+              { id: 'store', label: 'Buy Logins', icon: ShoppingBag, badge: null },
+              {
+                id: 'sms',
+                label: 'SMS',
+                icon: Phone,
+                badge: smsOrders.filter((o) => o.status === 'pending').length || null,
+              },
               { id: 'library', label: 'Library', icon: BookOpen, badge: library.length },
               { id: 'profile', label: 'Profile', icon: UserCircle2, badge: null },
             ] as const
@@ -1584,7 +1867,9 @@ function ClientDashboardContent() {
 
             {platforms.length === 0 ? (
               <p className={`text-sm py-8 text-center ${textMuted}`}>
-                No platforms are currently visible. Please check back soon.
+                {syncingData
+                  ? 'Syncing platforms...'
+                  : 'No platforms are currently visible. Please check back soon.'}
               </p>
             ) : (
               <div className="grid w-full min-w-0 grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3 sm:gap-4">
@@ -1783,6 +2068,405 @@ function ClientDashboardContent() {
               >
                 Continue to Checkout
               </button>
+            </div>
+          </div>
+        )}
+
+        {/* TAB 1C: VIRTUAL SMS */}
+        {activeTab === 'sms' && (
+          <div className="w-full min-w-0 space-y-5">
+            <div className={`w-full min-w-0 rounded-2xl border p-4 sm:p-6 space-y-4 ${surfaceCard}`}>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div
+                  className={`border-l-4 pl-3 ${
+                    isDark ? 'border-emerald-500' : 'border-[#064e3b]'
+                  }`}
+                >
+                  <h2 className="text-base sm:text-xl font-extrabold">
+                    Virtual SMS Numbers (20-Min Window)
+                  </h2>
+                  <p className={`text-xs sm:text-sm mt-0.5 ${textMuted}`}>
+                    Select a country and service to rent a number. You are charged only when the SMS code arrives.
+                  </p>
+                </div>
+                <div className={`text-xs font-bold px-3 py-1.5 rounded-xl border ${surfaceSubtle}`}>
+                  Wallet: <span className={textAccentStrong}>{walletBalance.toLocaleString()} XAF</span>
+                </div>
+              </div>
+
+              {smsPricing.length === 0 ? (
+                <p className={`text-xs py-6 text-center ${textMuted}`}>
+                  {syncingData
+                    ? 'Syncing SMS services...'
+                    : 'No SMS countries available yet. Configure active rows in sms_service_pricing.'}
+                </p>
+              ) : (
+                <div className="space-y-4">
+                  {/* COUNTRY SELECTOR */}
+                  <div className="relative space-y-1.5">
+                    <label
+                      htmlFor="sms-country-search-input"
+                      className={`block text-xs font-bold uppercase tracking-wider ${textMuted}`}
+                    >
+                      Search Country
+                    </label>
+                    <div className="relative flex items-center">
+                      <Search
+                        className={`w-4 h-4 pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 ${textMuted}`}
+                      />
+                      <input
+                        id="sms-country-search-input"
+                        type="text"
+                        value={smsCountrySearch}
+                        onFocus={() => setSmsCountryDropdownOpen(true)}
+                        onClick={() => setSmsCountryDropdownOpen(true)}
+                        onChange={(e) => {
+                          setSmsCountrySearch(e.target.value);
+                          setSmsCountryDropdownOpen(true);
+                        }}
+                        placeholder={
+                          selectedSmsCountryObj
+                            ? `${selectedSmsCountryObj.name} (${selectedSmsCountryObj.code})`
+                            : 'Click or type to choose a country...'
+                        }
+                        className={`w-full pl-10 pr-16 py-3 rounded-xl border text-sm font-medium focus:outline-none ${surfaceInput}`}
+                      />
+                      {selectedSmsCountryCode && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setSelectedSmsCountryCode('');
+                            setSmsCountrySearch('');
+                            setSelectedSmsPricingId('');
+                            setSmsServiceSearch('');
+                            setSmsServiceDropdownOpen(false);
+                            setSmsCountryDropdownOpen(true);
+                          }}
+                          aria-label="Clear country selection"
+                          className={`p-1 rounded-lg absolute right-9 top-1/2 -translate-y-1/2 cursor-pointer hover:opacity-80 ${textMuted}`}
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setSmsCountryDropdownOpen((prev) => !prev)}
+                        aria-label="Toggle country dropdown"
+                        className={`p-1.5 rounded-lg absolute right-2 top-1/2 -translate-y-1/2 cursor-pointer ${textMuted}`}
+                      >
+                        <ChevronDown
+                          className={`w-4 h-4 transition ${smsCountryDropdownOpen ? 'rotate-180' : ''}`}
+                        />
+                      </button>
+                    </div>
+
+                    {smsCountryDropdownOpen && (
+                      <div
+                        className={`rounded-xl border divide-y max-h-60 overflow-y-auto shadow-lg ${
+                          isDark
+                            ? 'bg-slate-950 border-slate-700 divide-slate-800'
+                            : 'bg-[#b8b09f] border-[#857d6c] divide-[#948c7b]'
+                        }`}
+                      >
+                        {smsCountries.length === 0 ? (
+                          <div className={`px-4 py-3 text-xs ${textMuted}`}>
+                            No matching country in catalog.
+                          </div>
+                        ) : (
+                          smsCountries.map((c) => {
+                            const isSelected = c.code === selectedSmsCountryCode;
+                            return (
+                              <button
+                                key={c.code}
+                                type="button"
+                                onClick={() => {
+                                  setSelectedSmsCountryCode(c.code);
+                                  setSmsCountrySearch(`${c.name} (${c.code})`);
+                                  setSmsCountryDropdownOpen(false);
+                                  setSelectedSmsPricingId('');
+                                  setSmsServiceSearch('');
+                                  setSmsServiceDropdownOpen(true);
+                                }}
+                                className={`w-full px-4 py-3 flex items-center justify-between gap-2 text-left text-xs sm:text-sm cursor-pointer transition ${instantButtonFeedback} ${
+                                  isSelected ? surfaceSelected : 'hover:opacity-85'
+                                }`}
+                              >
+                                <span className="font-bold">
+                                  {c.name} ({c.code})
+                                </span>
+                                <span className={`text-xs ${textMuted}`}>{c.count} services</span>
+                              </button>
+                            );
+                          })
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* SERVICE SELECTOR */}
+                  {selectedSmsCountryCode && (
+                    <div className="relative space-y-1.5 pt-1">
+                      <label
+                        htmlFor="sms-service-search-input"
+                        className={`block text-xs font-bold uppercase tracking-wider ${textMuted}`}
+                      >
+                        Search &amp; Select Service ({selectedSmsCountryObj?.name || ''})
+                      </label>
+                      <div className="relative flex items-center">
+                        <Search
+                          className={`w-4 h-4 pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 ${textMuted}`}
+                        />
+                        <input
+                          id="sms-service-search-input"
+                          type="text"
+                          value={smsServiceSearch}
+                          onFocus={() => setSmsServiceDropdownOpen(true)}
+                          onClick={() => setSmsServiceDropdownOpen(true)}
+                          onChange={(e) => {
+                            setSmsServiceSearch(e.target.value);
+                            setSmsServiceDropdownOpen(true);
+                          }}
+                          placeholder={
+                            selectedSmsItem
+                              ? `${selectedSmsItem.service_name} — ${Number(
+                                  selectedSmsItem.retail_price_xaf
+                                ).toLocaleString()} XAF`
+                              : 'Click or type to choose a service...'
+                          }
+                          className={`w-full pl-10 pr-16 py-3 rounded-xl border text-sm font-medium focus:outline-none ${surfaceInput}`}
+                        />
+                        {selectedSmsPricingId && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setSelectedSmsPricingId('');
+                              setSmsServiceSearch('');
+                              setSmsServiceDropdownOpen(true);
+                            }}
+                            aria-label="Clear service selection"
+                            className={`p-1 rounded-lg absolute right-9 top-1/2 -translate-y-1/2 cursor-pointer hover:opacity-80 ${textMuted}`}
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setSmsServiceDropdownOpen((prev) => !prev)}
+                          aria-label="Toggle service dropdown"
+                          className={`p-1.5 rounded-lg absolute right-2 top-1/2 -translate-y-1/2 cursor-pointer ${textMuted}`}
+                        >
+                          <ChevronDown
+                            className={`w-4 h-4 transition ${smsServiceDropdownOpen ? 'rotate-180' : ''}`}
+                          />
+                        </button>
+                      </div>
+
+                      {smsServiceDropdownOpen && (
+                        <div
+                          className={`rounded-xl border divide-y max-h-60 overflow-y-auto shadow-lg ${
+                            isDark
+                              ? 'bg-slate-950 border-slate-700 divide-slate-800'
+                              : 'bg-[#b8b09f] border-[#857d6c] divide-[#948c7b]'
+                          }`}
+                        >
+                          {servicesForSelectedCountry.length === 0 ? (
+                            <div className={`px-4 py-3 text-xs ${textMuted}`}>
+                              No matching service for this country.
+                            </div>
+                          ) : (
+                            servicesForSelectedCountry.map((svc) => {
+                              const active = svc.id === selectedSmsPricingId;
+                              return (
+                                <button
+                                  key={svc.id}
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedSmsPricingId(svc.id);
+                                    setSmsServiceSearch(svc.service_name);
+                                    setSmsServiceDropdownOpen(false);
+                                  }}
+                                  className={`w-full px-4 py-3 flex items-center justify-between gap-2 text-left text-xs sm:text-sm cursor-pointer transition ${instantButtonFeedback} ${
+                                    active ? surfaceSelected : 'hover:opacity-85'
+                                  }`}
+                                >
+                                  <span className="font-bold">{svc.service_name}</span>
+                                  <span className={`font-extrabold ${textAccentStrong}`}>
+                                    {Number(svc.retail_price_xaf).toLocaleString()} XAF
+                                  </span>
+                                </button>
+                              );
+                            })
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {selectedSmsItem && (
+                    <div className="space-y-3 pt-2">
+                      <div className={`rounded-xl border p-4 space-y-2.5 text-xs sm:text-sm ${surfaceSubtle}`}>
+                        <div className={`font-bold uppercase tracking-wider text-xs ${textAccent}`}>
+                          Checkout Summary
+                        </div>
+                        <div className="flex justify-between gap-2">
+                          <span className={textMuted}>Country &amp; Service</span>
+                          <span className="font-bold text-right">
+                            {selectedSmsItem.country_name} • {selectedSmsItem.service_name}
+                          </span>
+                        </div>
+                        <div className="flex justify-between gap-2">
+                          <span className={textMuted}>Number price (charged on SMS receipt)</span>
+                          <span className="font-bold">
+                            {selectedSmsItem.retail_price_xaf.toLocaleString()} XAF
+                          </span>
+                        </div>
+                        <div className="flex justify-between gap-2">
+                          <span className={textMuted}>Valid for</span>
+                          <span className="font-bold">20 minutes</span>
+                        </div>
+                        <div className="flex justify-between gap-2 border-t border-slate-800/40 pt-2">
+                          <span className={textMuted}>Estimated balance after SMS</span>
+                          <span
+                            className={
+                              walletBalance <= 0 || walletBalance < selectedSmsItem.retail_price_xaf
+                                ? textDangerInline
+                                : `font-bold ${textAccentStrong}`
+                            }
+                          >
+                            {(walletBalance - selectedSmsItem.retail_price_xaf).toLocaleString()} XAF
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className={`rounded-xl border p-4 ${surfaceSubtle}`}>
+                        {walletBalance > 0 && walletBalance >= selectedSmsItem.retail_price_xaf ? (
+                          <button
+                            type="button"
+                            disabled={orderingSms}
+                            onClick={() => void handleOrderSmsNumber()}
+                            className={`w-full py-3 px-4 rounded-xl border font-bold text-xs sm:text-sm cursor-pointer inline-flex items-center justify-center gap-2 ${buttonPrimary} ${instantButtonFeedback}`}
+                          >
+                            {orderingSms && <Loader2 className="w-4 h-4 animate-spin" />}
+                            <span>
+                              {orderingSms
+                                ? 'Getting Number...'
+                                : `Get Number (${selectedSmsItem.retail_price_xaf.toLocaleString()} XAF on SMS)`}
+                            </span>
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setTopupModalOpen(true)}
+                            className={`w-full py-3 px-4 rounded-xl border font-bold text-xs sm:text-sm cursor-pointer ${buttonPrimary} ${instantButtonFeedback}`}
+                          >
+                            +Deposit first
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <div className={`w-full min-w-0 rounded-2xl border p-4 sm:p-6 space-y-3 ${surfaceCard}`}>
+              <h3 className="text-sm sm:text-base font-bold">Your SMS Orders</h3>
+              {smsOrders.length === 0 ? (
+                <p className={`text-xs py-4 text-center ${textMuted}`}>No virtual SMS orders yet.</p>
+              ) : (
+                <div className="space-y-2.5">
+                  {smsOrders.map((ord) => {
+                    const remainingSec = Math.max(
+                      0,
+                      Math.floor((new Date(ord.expires_at).getTime() - nowTick) / 1000)
+                    );
+                    const mins = String(Math.floor(remainingSec / 60)).padStart(2, '0');
+                    const secs = String(remainingSec % 60).padStart(2, '0');
+                    const isBusy = smsActionOrderId === ord.id;
+                    const isCompletedOrder =
+                      ord.status === 'completed' ||
+                      ord.status === 'received' ||
+                      Boolean(ord.sms_code);
+                    const canCancelOrRefund = ord.status === 'pending' && !isCompletedOrder;
+
+                    return (
+                      <div
+                        key={ord.id}
+                        className={`rounded-xl border p-3.5 text-xs space-y-2 ${surfaceSubtle}`}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="font-bold text-sm">
+                            {ord.service_name} • {ord.country_name}
+                          </div>
+                          <span className={`font-extrabold uppercase ${textAccentStrong}`}>
+                            {ord.status} • {Number(ord.price_xaf).toLocaleString()} XAF
+                          </span>
+                        </div>
+
+                        {ord.phone_number && (
+                          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800/30 px-3 py-2">
+                            <span className="font-mono text-xs sm:text-sm font-bold">
+                              Number: {ord.phone_number}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void handleCopyValue(`phone-${ord.id}`, ord.phone_number || '')
+                              }
+                              className={`px-2.5 py-1 rounded-lg border font-semibold cursor-pointer ${buttonSecondary} ${instantButtonFeedback}`}
+                            >
+                              {copiedField === `phone-${ord.id}` ? 'Copied' : 'Copy Number'}
+                            </button>
+                          </div>
+                        )}
+
+                        {canCancelOrRefund && (
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className={textMuted}>
+                              Time left: <strong>{mins}:{secs}</strong>
+                            </span>
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => void handleCheckOrRefundSmsOrder(ord.id, false)}
+                                className={`px-3 py-1.5 rounded-lg border font-semibold cursor-pointer ${buttonSecondary} ${instantButtonFeedback}`}
+                              >
+                                {isBusy ? 'Checking...' : 'Check SMS'}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => void handleCheckOrRefundSmsOrder(ord.id, true)}
+                                className={`px-3 py-1.5 rounded-lg border font-semibold cursor-pointer ${buttonSecondary} ${instantButtonFeedback}`}
+                              >
+                                Cancel &amp; Refund
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
+                        {ord.sms_code && (
+                          <div className="flex items-center justify-between gap-2 pt-1">
+                            <span>
+                              SMS Code: <strong className="font-mono text-sm">{ord.sms_code}</strong>
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => void handleCopyValue(`sms-${ord.id}`, ord.sms_code || '')}
+                              className={`px-2.5 py-1 rounded-lg border font-semibold cursor-pointer ${buttonSecondary} ${instantButtonFeedback}`}
+                            >
+                              {copiedField === `sms-${ord.id}` ? 'Copied' : 'Copy Code'}
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           </div>
         )}
@@ -2071,15 +2755,6 @@ function ClientDashboardContent() {
                   </div>
                   <p className="text-xs sm:text-sm leading-relaxed break-words">{inviteMessage}</p>
                 </div>
-
-                <div className={`rounded-xl border p-3.5 space-y-1.5 text-xs ${surfaceSubtle}`}>
-                  <div className={`font-bold ${textAccentStrong}`}>
-                    How Your Friend Saves It to Their Home Screen
-                  </div>
-                  <p className={textMuted}>
-                    Mobile browsers do not let a link silently place an icon on a phone without confirmation. After your friend opens the link in their browser, they can tap <strong>Share -&gt; Add to Home Screen</strong> (iPhone/Safari) or <strong>Menu -&gt; Add to Home screen / Bookmark</strong> (Android/Chrome) to save and launch it directly from their home screen.
-                  </p>
-                </div>
               </div>
             )}
 
@@ -2091,7 +2766,7 @@ function ClientDashboardContent() {
                 <div>
                   <h2 className="text-lg font-bold">Manage Profile</h2>
                   <p className={`text-xs ${textMuted}`}>
-                    Update your display name or email address. When your email change is confirmed, you will sign in with your new email instead of your old one.
+                    Update your display name or email address.
                   </p>
                 </div>
 
@@ -2261,7 +2936,7 @@ function ClientDashboardContent() {
                   <div>
                     <h2 className="text-lg font-bold">Notifications &amp; Activity Log</h2>
                     <p className={`text-xs ${textMuted}`}>
-                      Live updates for deposits, purchases, platforms, promotions, and account activity.
+                      Live updates for deposits, refunds, purchases, platforms, promotions, and account activity.
                     </p>
                   </div>
 
@@ -2293,8 +2968,7 @@ function ClientDashboardContent() {
                 </div>
 
                 <p className={`text-[11px] ${textMuted}`}>
-                  Browser permission: <strong>{pushPermission}</strong>. On iPhone/iPad, add Social Vault
-                  to your Home Screen first so background push notifications can appear.
+                  Browser permission: <strong>{pushPermission}</strong>.
                 </p>
 
                 {pushStatusMsg && (
@@ -2328,7 +3002,7 @@ function ClientDashboardContent() {
                   <div>
                     <h2 className="text-lg font-bold">Transaction History</h2>
                     <p className={`text-xs ${textMuted}`}>
-                      Your completed deposits and account purchases with exact item and status details.
+                      Your deposits, refunds, and purchases with exact item and status details.
                     </p>
                   </div>
                   <div className={`rounded-xl border px-3.5 py-2 text-right ${surfaceSubtle}`}>
@@ -2345,15 +3019,18 @@ function ClientDashboardContent() {
                   <div className="space-y-2.5">
                     {transactions.map((tx) => {
                       const purchaseSummary =
-                        tx.type === 'purchase' ? getPurchaseSummary(tx) : null;
+                        tx.type === 'purchase' || tx.type === 'debit'
+                          ? getPurchaseSummary(tx)
+                          : null;
                       const txStatusText =
                         purchaseSummary?.statusLabel ||
-                        (tx.status === 'successful'
+                        (tx.status === 'successful' || tx.status === 'completed'
                           ? 'Completed'
                           : tx.status === 'pending'
                             ? 'Pending'
                             : 'Failed');
                       const txAmount = getTxAmountXaf(tx);
+                      const isCredit = tx.type === 'topup' || tx.type === 'refund';
 
                       return (
                         <div
@@ -2364,18 +3041,17 @@ function ClientDashboardContent() {
                             <div className="font-bold">
                               {tx.type === 'topup'
                                 ? 'Wallet Top-Up (Fapshi)'
-                                : `Bought: ${purchaseSummary?.itemName || 'Account'}`}
+                                : tx.type === 'refund'
+                                  ? 'SMS Order Refund'
+                                  : `Bought: ${purchaseSummary?.itemName || 'Account'}`}
                             </div>
                             <div className={`text-xs ${textMuted}`}>
                               {new Date(tx.created_at).toLocaleString()}
-                              {tx.type === 'purchase' ? ' • Delivered to My Library' : ''}
                             </div>
                           </div>
                           <div className="text-right shrink-0">
-                            <div
-                              className={`font-extrabold ${tx.type === 'topup' ? textAccentStrong : ''}`}
-                            >
-                              {tx.type === 'topup' ? '+' : '-'}
+                            <div className={`font-extrabold ${isCredit ? textAccentStrong : ''}`}>
+                              {isCredit ? '+' : '-'}
                               {txAmount.toLocaleString()} XAF
                             </div>
                             <div className={`text-xs font-semibold ${textAccentStrong}`}>
@@ -2399,7 +3075,7 @@ function ClientDashboardContent() {
                   Every account listed on Social Vault is sold once and marked sold immediately upon purchase.
                 </p>
                 <p className={textMuted}>
-                  Wallet deposits via Fapshi are credited upon payment confirmation. Please contact Help Center or 24/7 Support promptly if you encounter any login issue.
+                  Wallet deposits via Fapshi are credited upon payment confirmation.
                 </p>
               </div>
             )}
@@ -2414,7 +3090,7 @@ function ClientDashboardContent() {
                   <div>
                     <h2 className="text-lg font-bold">Help Center &amp; Customer Support</h2>
                     <p className={`text-xs ${textMuted}`}>
-                      Send a message directly to the Social Vault admin email for help with orders, logins, or deposits.
+                      Send a message directly to the Social Vault admin email.
                     </p>
                   </div>
                 </div>
@@ -2479,16 +3155,16 @@ function ClientDashboardContent() {
                   <div className={`rounded-xl border p-3.5 ${surfaceSubtle}`}>
                     <div className={`font-bold mb-1 ${textAccentStrong}`}>1. Top Up Your Wallet</div>
                     <p className={textMuted}>
-                      Click <strong>Top Up Wallet</strong>, pick or enter an amount in XAF, and complete payment via Fapshi. Use <strong>Verify Payment</strong> anytime to refresh your balance.
+                      Click <strong>Top Up Wallet</strong>, pick or enter an amount in XAF, and complete payment via Fapshi. Use <strong>Verify Payment</strong> anytime to refresh your balance and reconcile refunds.
                     </p>
                   </div>
 
                   <div className={`rounded-xl border p-3.5 ${surfaceSubtle}`}>
                     <div className={`font-bold mb-1 ${textAccentStrong}`}>
-                      2. Choose Platform, Directory &amp; Age
+                      2. Choose Platform, Directory &amp; Age or Rent SMS
                     </div>
                     <p className={textMuted}>
-                      Pick a platform on the dashboard, choose a directory and age if applicable, and proceed to the dedicated <strong>Checkout</strong> page. Direct platforms go straight to checkout.
+                      Pick a platform on the dashboard, or switch to <strong>SMS</strong> to rent a number and receive your code.
                     </p>
                   </div>
 
@@ -2497,7 +3173,7 @@ function ClientDashboardContent() {
                       3. Access Credentials in My Library
                     </div>
                     <p className={textMuted}>
-                      Credentials appear immediately in a pop-up after payment and stay saved in <strong>My Library</strong>.
+                      Purchased accounts appear immediately and stay saved in <strong>My Library</strong>.
                     </p>
                   </div>
                 </div>
@@ -2524,10 +3200,6 @@ function ClientDashboardContent() {
                 <X className="w-4 h-4" />
               </button>
             </div>
-
-            <p className="text-xs text-slate-400">
-              Closing this window keeps your login details safely stored in your Library.
-            </p>
 
             <div className="space-y-2">
               {Object.entries(deliveredPopup.credentials).map(([key, val]) => (
